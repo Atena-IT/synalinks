@@ -72,7 +72,10 @@ _AVAILABLE_BACKEND = ["pydantic"]
 _RANDOM_SEED = 123
 
 np.random.seed(_RANDOM_SEED)
-random.seed(_RANDOM_SEED)
+# Synalinks' own generator, never the process-wide `random`: OpenTelemetry (and so
+# MLflow's tracing) draws trace and span ids from that one, and seeding it gives
+# every process the same ids.
+python_rng = random.Random(_RANDOM_SEED)
 
 logger = logging.getLogger("synalinks")
 logger.propagate = False
@@ -231,13 +234,17 @@ def set_epsilon(value):
 def set_seed(value):
     """Set the value of the random seed for reproductability.
 
+    Seeds `numpy.random` and synalinks' own generator, not Python's global
+    `random`: OpenTelemetry draws trace and span ids from that one. Code that
+    needs the global `random` seeded seeds it itself.
+
     Args:
-        value (float): The new value of epsilon.
+        value (int): The new seed.
     """
     global _RANDOM_SEED
     _RANDOM_SEED = value
     np.random.seed(_RANDOM_SEED)
-    random.seed(_RANDOM_SEED)
+    python_rng.seed(_RANDOM_SEED)
 
 
 @synalinks_export(
