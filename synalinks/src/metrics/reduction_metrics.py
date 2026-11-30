@@ -13,6 +13,7 @@ from synalinks.src.metrics.metric import apply_masks
 from synalinks.src.metrics.metric import mask_data_models
 from synalinks.src.saving import serialization_lib
 from synalinks.src.utils.python_utils import accepts_argument
+from synalinks.src.utils.python_utils import docstring_summary
 
 
 def reduce_to_samplewise_values(values, reduce_fn):
@@ -29,7 +30,7 @@ class Total(DataModel):
 
 @synalinks_export("synalinks.metrics.Sum")
 class Sum(Metric):
-    """Compute the (weighted) sum of the given values.
+    """Running (weighted) sum; a building block for custom metrics, not a score.
 
     For example, if `values` is `[1, 3, 5, 7]` then their sum is 16.
 
@@ -69,6 +70,7 @@ class Sum(Metric):
     def __init__(
         self,
         name="sum",
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -80,6 +82,7 @@ class Sum(Metric):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )
         self.total = self.add_variable(
             data_model=Total,
@@ -89,7 +92,7 @@ class Sum(Metric):
     async def update_state(self, values):
         values = reduce_to_samplewise_values(values, reduce_fn=numpy.sum)
         total = self.total.get("total")
-        self.total.update({"total": float(numpy.sum(total, values))})
+        self.total.update({"total": float(total + numpy.sum(values))})
 
     def reset_state(self):
         self.total.assign(Total())
@@ -105,7 +108,7 @@ class TotalWithCount(DataModel):
 
 @synalinks_export("synalinks.metrics.Mean")
 class Mean(Metric):
-    """Compute the mean of the given values.
+    """Running (weighted) mean; a building block for custom metrics, not a score.
 
     For example, if values is `[1, 3, 5, 7]` then the mean is 4.
 
@@ -145,6 +148,7 @@ class Mean(Metric):
     def __init__(
         self,
         name="mean",
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -156,6 +160,7 @@ class Mean(Metric):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )
         self.total_with_count = self.add_variable(
             data_model=TotalWithCount, name="total_with_count"
@@ -204,8 +209,8 @@ class RewardTracker(Metric):
         name (str): Optional name of the tracker.
     """
 
-    def __init__(self, reduction="mean", name="reward"):
-        super().__init__(name=name)
+    def __init__(self, reduction="mean", name="reward", description=None):
+        super().__init__(name=name, description=description)
         self.reduction = reduction
         self.stats = self.add_variable(data_model=RewardStats, name="total_with_count")
 
@@ -243,7 +248,7 @@ class RewardTracker(Metric):
 
 @synalinks_export("synalinks.metrics.MeanMetricWrapper")
 class MeanMetricWrapper(Mean):
-    """Wrap a stateless metric function with the `Mean` metric.
+    """Average a per-sample function as a metric; for stateless custom metrics.
 
     You could use this class to quickly build a mean metric from a function. The
     function needs to have the signature `fn(y_true, y_pred)` and return a
@@ -281,6 +286,7 @@ class MeanMetricWrapper(Mean):
         self,
         fn,
         name=None,
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -293,9 +299,12 @@ class MeanMetricWrapper(Mean):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )
         self._fn = fn
         self._fn_kwargs = kwargs
+        if description is None and type(self) is MeanMetricWrapper:
+            self.description = docstring_summary(fn)
 
     async def update_state(self, y_true, y_pred, x=None):
         masks = {
@@ -307,9 +316,10 @@ class MeanMetricWrapper(Mean):
         y_true, y_pred = apply_masks(y_true, y_pred, **masks)
         kwargs = dict(self._fn_kwargs)
         if accepts_argument(self._fn, "x"):
-            kwargs["x"] = mask_data_models(x, **masks)
+            kwargs["x"] = mask_data_models(x)  # Masks select y_true/y_pred fields.
         values = await self._fn(y_true, y_pred, **kwargs)
-        return await super().update_state(values)
+        # No grade counts as 0.0 (as for rewards), not as a NaN sample.
+        return await super().update_state(0.0 if values is None else values)
 
     async def close(self):
         """Close the reward this metric wraps (a judge's program). Idempotent."""

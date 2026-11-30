@@ -105,6 +105,9 @@ class RubricsAsJudgeTest(testing.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "weights must be positive"):
             Rubric(name="correct", description="Correct.", weight=0)
+        for weight in (float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "weights must be positive"):
+                Rubric(name="correct", description="Correct.", weight=weight)
 
     def test_rubrics_as_judge_preset(self):
         language_model = LanguageModel(model="ollama/mistral")
@@ -359,3 +362,21 @@ class RubricsAsJudgeWithDecisionModelTest(testing.TestCase):
         restored = rewards.deserialize(rewards.serialize(reward))
         self.assertIsInstance(restored.program.decision_model, DecisionModel)
         self.assertIsNone(restored.program.score_type)
+
+
+class ReservedRubricNameTest(testing.TestCase):
+    def test_rubric_named_like_a_grade_sheet_field_is_prefixed(self):
+        from synalinks.src.modules.language_models import LanguageModel
+
+        program = RubricsAsJudgeProgram(
+            language_model=LanguageModel(model="ollama/mistral"),
+            rubrics=[
+                {"name": "critique", "description": "A"},
+                {"name": "reward", "description": "B"},
+            ],
+        )
+        self.assertEqual(
+            program.schema["required"],
+            ["critique", "criterion_critique", "criterion_reward"],
+        )
+        self.assertEqual(program.schema["properties"]["critique"]["type"], "string")

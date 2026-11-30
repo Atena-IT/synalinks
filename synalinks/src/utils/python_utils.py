@@ -10,11 +10,18 @@ import marshal
 import os
 import types as python_types
 
+import docstring_parser
+
 
 def default(method):
     """Decorates a method to detect overrides in subclasses."""
     method._is_default = True
     return method
+
+
+def docstring_summary(obj):
+    """Return the first line of `obj`'s docstring, or `""` without one."""
+    return docstring_parser.parse(obj.__doc__ or "").short_description or ""
 
 
 def is_default(method):
@@ -159,6 +166,9 @@ def remove_by_id(lst, value):
 def pythonify_logs(logs):
     """Flatten and convert log values to Python-native types.
 
+    A nested dict's keys are prefixed with its key: `{"accuracy": {"cat": 1}}`
+    becomes `{"accuracy_cat": 1.0}`.
+
     This function attempts to convert dict value by `float(value)` and skips
     the conversion if it fails.
 
@@ -173,7 +183,8 @@ def pythonify_logs(logs):
     result = {}
     for key, value in sorted(logs.items()):
         if isinstance(value, dict):
-            result.update(pythonify_logs(value))
+            # Prefixed: `{label: score}` results of two metrics must not collide.
+            result.update(pythonify_logs({f"{key}_{k}": v for k, v in value.items()}))
         else:
             try:
                 value = float(value)

@@ -3,21 +3,23 @@
 # License Apache 2.0: (c) 2025-2026 Yoan Sallami (Synalinks Team)
 
 import asyncio
+import copy
 import inspect
 import json
 import warnings
 
 import numpy as np
 
-from synalinks.src import backend
 from synalinks.src import callbacks as callbacks_module
 from synalinks.src import metrics as metrics_module
 from synalinks.src import optimizers as optimizers_module
 from synalinks.src import rewards as rewards_module
 from synalinks.src import tree
 from synalinks.src.backend.common import numpy
+from synalinks.src.backend.common.op_scope import SAMPLE_INDEX
 from synalinks.src.backend.common.op_scope import PhaseClock
 from synalinks.src.backend.common.op_scope import op_scope
+from synalinks.src.metrics.agents_metrics import SampledRewardMetric
 from synalinks.src.saving import serialization_lib
 from synalinks.src.trainers.compile_utils import CompileMetrics
 from synalinks.src.trainers.compile_utils import CompileReward
@@ -55,32 +57,41 @@ def _own_metrics(metrics):
         lazily-built `CompileMetrics`, so state from one program leaks into the
         next.
 
-    Cloning per compile removes both at the root. String / callable identifiers
-    are left untouched -- they're resolved into a fresh metric per program by
-    `CompileMetrics` anyway, so they're already isolated.
+    Cloning per compile removes both at the root. A wrapped reward is kept by
+    reference, so a judge still runs (and is billed) on the user's model.
+    Callables and string identifiers are resolved into a fresh metric per
+    program by `CompileMetrics`, except the name of an operational metric,
+    resolved here so it can be bound to the program.
     """
     if metrics is None:
         return None
 
     def clone(m):
+        if isinstance(m, str):
+            # An operational metric by name must exist now to be bound below.
+            resolved = metrics_module.get(m)
+            if not hasattr(resolved, "bind_program"):
+                return m
+            resolved.name = m  # Logged under the given name, as `CompileMetrics` does.
+            return resolved
         if not isinstance(m, metrics_module.Metric):
             return m
-        # Rebuild from config; config objects (a wrapped reward...) stay by reference.
-        try:
-            return type(m).from_config(m.get_config())
-        except Exception:
-            # A bare callable the registry cannot locate: rebuild it directly.
-            if isinstance(m, metrics_module.MeanMetricWrapper):
-                return type(m)(
-                    fn=m._fn,
-                    name=m.name,
-                    in_mask=m.in_mask,
-                    out_mask=m.out_mask,
-                    in_mask_pattern=m.in_mask_pattern,
-                    out_mask_pattern=m.out_mask_pattern,
-                    **m._fn_kwargs,
-                )
-            raise
+        # A wrapped reward stays by reference: a judge keeps the user's model.
+        if type(m) is metrics_module.MeanMetricWrapper:
+            return type(m)(
+                fn=m._fn,
+                name=m.name,
+                in_mask=m.in_mask,
+                out_mask=m.out_mask,
+                in_mask_pattern=m.in_mask_pattern,
+                out_mask_pattern=m.out_mask_pattern,
+                **m._fn_kwargs,
+            )
+        if isinstance(m, SampledRewardMetric):
+            return type(m)(
+                k=m.k, reward=m.reward, pass_threshold=m.pass_threshold, name=m.name
+            )
+        return type(m).from_config(m.get_config())
 
     return tree.map_structure(clone, metrics)
 
@@ -226,13 +237,13 @@ class Trainer:
             if not isinstance(module, Trainer):
                 continue
             own_metrics = []
-            if self._reward_tracker is not None:
-                own_metrics.append(self._reward_tracker)
-            if self._compile_metrics is not None:
-                own_metrics.append(self._compile_metrics)
-            if self._compile_reward is not None:
-                own_metrics.extend(self._compile_reward.metrics)
-            own_metrics.extend(self._metrics)
+            if module._reward_tracker is not None:
+                own_metrics.append(module._reward_tracker)
+            if module._compile_metrics is not None:
+                own_metrics.append(module._compile_metrics)
+            if module._compile_reward is not None:
+                own_metrics.extend(module._compile_reward.metrics)
+            own_metrics.extend(module._metrics)
             for m in own_metrics:
                 module._tracker.untrack(m)
             module._reward_tracker = None
@@ -252,7 +263,9 @@ class Trainer:
         else:
             output_names = None
         if reward is not None:
-            reward = rewards_module.get(reward)
+            # Per-output rewards are resolved by `CompileReward`, leaf by leaf.
+            if not tree.is_nested(reward) or "class_name" in reward:
+                reward = rewards_module.get(reward)
             reduction = getattr(reward, "reduction", "mean")
             self._compile_reward = CompileReward(
                 reward,
@@ -389,46 +402,6 @@ class Trainer:
                 rewards = [0.0]
             return rewards
 
-    def stateless_compute_reward(
-        self,
-        trainable_variables,
-        non_trainable_variables,
-        metrics_variables,
-        x=None,
-        y=None,
-        y_pred=None,
-        training=True,
-    ):
-        var_mapping = list(zip(self.trainable_variables, trainable_variables))
-        var_mapping.extend(zip(self.non_trainable_variables, non_trainable_variables))
-        var_mapping.extend(zip(self.metrics_variables, metrics_variables))
-        with backend.StatelessScope(state_mapping=var_mapping) as scope:
-            # Note that this is needed for the regularization reward, which need
-            # the latest value of train/non-trainable variables.
-            reward = self._compute_reward(
-                x,
-                y,
-                y_pred,
-                training=training,
-            )
-
-        # Update non trainable vars (may have been updated in compute_reward)
-        non_trainable_variables = []
-        for v in self.non_trainable_variables:
-            new_v = scope.get_current_value(v)
-            non_trainable_variables.append(new_v)
-
-        # Update metrics vars (may have been updated in compute_reward)
-        metrics_variables = []
-        for v in self.metrics_variables:
-            new_v = scope.get_current_value(v)
-            metrics_variables.append(new_v)
-        return reward, (
-            trainable_variables,
-            non_trainable_variables,
-            metrics_variables,
-        )
-
     async def compute_metrics(self, x, y, y_pred):
         """Update metric states and collect all metrics to be returned.
 
@@ -452,9 +425,10 @@ class Trainer:
         if self._compile_metrics is not None:
             # Feed the whole batch: `BatchMetric`s (e.g. `PassAtK`) consume it
             # at once, ordinary metrics are still updated per-sample.
-            await self._compile_metrics.update_state_batch(
-                y, y_pred, None if x is None else list(x)
-            )
+            with op_scope("reward", clock=self._phase_clock):  # A metric's judge.
+                await self._compile_metrics.update_state_batch(
+                    y, y_pred, None if x is None else list(x)
+                )
         return self.get_metrics_result()
 
     def get_metrics_result(self):
@@ -791,6 +765,17 @@ class Trainer:
                 # Override with model metrics instead of last step logs if needed.
                 epoch_logs = dict(self._get_metrics_result_or_logs(logs))
 
+                # Validation resets the metrics: the optimizer phase's keep counting.
+                optimizer_metrics = [
+                    m
+                    for m in getattr(self._compile_metrics, "metrics", [])
+                    if getattr(m, "_phase", None) == "optimizer"
+                ]
+                baselines = [
+                    {k: copy.copy(v) for k, v in vars(m).items() if "baseline" in k}
+                    for m in optimizer_metrics
+                ]
+
                 # Run validation.
                 if validation_data is not None and self._should_eval(
                     epoch, validation_freq
@@ -817,15 +802,25 @@ class Trainer:
                     val_logs = {"val_" + name: val for name, val in val_logs.items()}
                     epoch_logs.update(val_logs)
 
+                for metric, baseline in zip(optimizer_metrics, baselines):
+                    vars(metric).update(baseline)
                 if self.trainable_variables and isinstance(
                     self.optimizer, optimizers_module.Optimizer
                 ):
-                    await self.optimizer.on_epoch_end(
-                        epoch,
-                        self.trainable_variables,
-                        logs=epoch_logs,
-                        val_size=len(val_x) if val_x is not None else None,
-                    )
+                    with op_scope("optimizer", clock=self._phase_clock):
+                        await self.optimizer.on_epoch_end(
+                            epoch,
+                            self.trainable_variables,
+                            logs=epoch_logs,
+                            val_size=len(val_x) if val_x is not None else None,
+                        )
+                # The epoch's optimizer metrics include its end-of-epoch work.
+                for metric in optimizer_metrics:
+                    for key in epoch_logs:
+                        if not key.startswith("val_") and (
+                            key == metric.name or key.endswith("_" + metric.name)
+                        ):
+                            epoch_logs[key] = metric.result()
 
                 callbacks.on_epoch_end(epoch, epoch_logs)
                 training_logs = epoch_logs
@@ -927,6 +922,8 @@ class Trainer:
         # and handed to the first `test_on_batch` instead of being dropped and
         # recomputed. Nothing is skipped either way; the difference is one
         # forward pass, which for an agent program is a whole agent run.
+        # Reset first: the build pass is scored, so its usage counts too.
+        self.reset_metrics()
         prebuilt_y_pred = None
         if not all(module.built for module in self._flatten_modules()):
             # Build the model on one batch of data.
@@ -958,7 +955,6 @@ class Trainer:
         callbacks.on_test_begin()
         try:
             logs = {}
-            self.reset_metrics()
             for step, iterator in epoch_iterator:
                 callbacks.on_test_batch_begin(step)
                 data = iterator[0]
@@ -1172,7 +1168,12 @@ class Trainer:
         # (e.g. `callbacks.Monitor` logs them as per-trace assessments).
         self._per_sample_rewards = list(rewards)
         self._per_sample_targets = (
-            [None if t is None else t.get_json() for t in y] if y is not None else None
+            [
+                tree.map_structure(lambda t: None if t is None else t.get_json(), y_t)
+                for y_t in y
+            ]
+            if y is not None
+            else None
         )
         await self._reward_tracker.update_state(rewards)
 
@@ -1197,11 +1198,13 @@ class Trainer:
         # only. See synalinks.src.backend.common.op_scope; the active phase
         # is one of "inference", "reward", "optimizer", or None.
         with op_scope("inference", clock=self._phase_clock):
-            tasks = []
-            for inputs in x:
-                tasks.append(self(inputs, training=training))
-            y_pred = await asyncio.gather(*tasks)
-            return y_pred
+
+            async def run(index, inputs):
+                # Each task has its own context copy: no leak between samples.
+                SAMPLE_INDEX.set(index)
+                return await self(inputs, training=training)
+
+            return await asyncio.gather(*[run(i, inputs) for i, inputs in enumerate(x)])
 
     def get_compile_config(self):
         """Returns a serialized config with information for compiling the program.
@@ -1239,7 +1242,7 @@ class Trainer:
             return
         config = serialization_lib.deserialize_synalinks_object(config)
         self.compile(**config)
-        if hasattr(self, "optimizer") and self.built:
+        if self.optimizer is not None and self.built:
             # Create optimizer variables/programs.
             if not self.optimizer.built:
                 run_maybe_nested(self.optimizer.build(self.trainable_variables))

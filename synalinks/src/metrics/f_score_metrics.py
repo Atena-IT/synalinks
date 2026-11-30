@@ -3,18 +3,17 @@
 # License Apache 2.0: (c) 2025-2026 Yoan Sallami (Synalinks Team)
 
 from collections import Counter
-from itertools import zip_longest
 from typing import List
 from typing import Optional
 
-from synalinks.src import backend
 from synalinks.src import tree
 from synalinks.src.api_export import synalinks_export
 from synalinks.src.backend import DataModel
 from synalinks.src.backend.common import numpy as np
 from synalinks.src.metrics.metric import Metric
+from synalinks.src.metrics.metric import accumulate
+from synalinks.src.metrics.metric import align_leaves
 from synalinks.src.metrics.metric import apply_masks
-from synalinks.src.metrics.metric import ragged_add
 from synalinks.src.metrics.metrics_utils import aggregate_scores
 from synalinks.src.utils import nlp_utils
 
@@ -24,11 +23,12 @@ class FBetaState(DataModel):
     false_positives: Optional[List[float]] = None
     false_negatives: Optional[List[float]] = None
     intermediate_weights: Optional[List[float]] = None
+    fields: Optional[List[str]] = None
 
 
 @synalinks_export("synalinks.metrics.FBetaScore")
 class FBetaScore(Metric):
-    """Computes F-Beta score.
+    """Token F-beta on text; use for extractive QA, not labels or booleans.
 
     Formula:
 
@@ -92,6 +92,7 @@ class FBetaScore(Metric):
         average=None,
         beta=1.0,
         name="fbeta_score",
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -103,6 +104,7 @@ class FBetaScore(Metric):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )
         if average not in (None, "micro", "macro", "weighted"):
             raise ValueError(
@@ -142,13 +144,8 @@ class FBetaScore(Metric):
 
         if y_true is None:
             return
-        y_true = tree.flatten(tree.map_structure(lambda x: str(x), y_true.get_json()))
-        # A failed prediction (`y_pred is None`) scores as an empty one.
-        y_pred = (
-            []
-            if y_pred is None
-            else tree.flatten(tree.map_structure(lambda x: str(x), y_pred.get_json()))
-        )
+        # A leaf missing on one side (or a failed prediction) scores as "".
+        fields, y_true, y_pred = align_leaves(y_true, y_pred, fill="")
 
         true_positives = []
         false_positives = []
@@ -157,48 +154,25 @@ class FBetaScore(Metric):
         # For each field of y_true and y_pred. SQuAD-style multiset (Counter)
         # intersection, needed so identical strings with repeated tokens
         # score 1.0.
-        # zip_longest, not zip: unmatched leaves (pred and gold structures can
-        # disagree on variable-length arrays) must be scored; the "" fill has
-        # no tokens, so they land entirely in false positives/negatives.
-        for yt, yp in zip_longest(y_true, y_pred, fillvalue=""):
+        for yt, yp in zip(y_true, y_pred):
             y_true_tokens = nlp_utils.normalize_and_tokenize(str(yt))
             y_pred_tokens = nlp_utils.normalize_and_tokenize(str(yp))
+            if not y_true_tokens and not y_pred_tokens:
+                # Both blank: a correct (empty) answer, not a 0/0.
+                y_true_tokens = y_pred_tokens = [""]
             num_common = sum((Counter(y_true_tokens) & Counter(y_pred_tokens)).values())
             true_positives.append(num_common)
             false_positives.append(len(y_pred_tokens) - num_common)
             false_negatives.append(len(y_true_tokens) - num_common)
             intermediate_weights.append(len(y_true_tokens))
 
-        true_positives = np.convert_to_numpy(true_positives)
-        false_positives = np.convert_to_numpy(false_positives)
-        false_negatives = np.convert_to_numpy(false_negatives)
-        intermediate_weights = np.convert_to_numpy(intermediate_weights)
-
-        current_true_positives = self.state.get("true_positives")
-        if current_true_positives:
-            true_positives = ragged_add(current_true_positives, true_positives)
-
-        current_false_positives = self.state.get("false_positives")
-        if current_false_positives:
-            false_positives = ragged_add(current_false_positives, false_positives)
-
-        current_false_negatives = self.state.get("false_negatives")
-        if current_false_negatives:
-            false_negatives = ragged_add(current_false_negatives, false_negatives)
-
-        current_intermediate_weights = self.state.get("intermediate_weights")
-        if current_intermediate_weights:
-            intermediate_weights = ragged_add(
-                current_intermediate_weights, intermediate_weights
-            )
-
-        self.state.update(
-            {
-                "true_positives": true_positives.tolist(),
-                "false_positives": false_positives.tolist(),
-                "false_negatives": false_negatives.tolist(),
-                "intermediate_weights": intermediate_weights.tolist(),
-            }
+        accumulate(
+            self.state,
+            fields,
+            true_positives=true_positives,
+            false_positives=false_positives,
+            false_negatives=false_negatives,
+            intermediate_weights=intermediate_weights,
         )
 
     def result(self):
@@ -220,10 +194,8 @@ class FBetaScore(Metric):
             fp = np.sum(fp)
             fn = np.sum(fn)
 
-        precision = np.convert_to_tensor(
-            np.divide(tp, np.add(tp, fp) + backend.epsilon())
-        )
-        recall = np.convert_to_tensor(np.divide(tp, np.add(tp, fn) + backend.epsilon()))
+        precision = np.divide_no_nan(tp, np.add(tp, fp))
+        recall = np.divide_no_nan(tp, np.add(tp, fn))
 
         formula = getattr(self, "_formula", "fbeta")
         if formula == "precision":
@@ -233,7 +205,7 @@ class FBetaScore(Metric):
         else:
             mul_value = precision * recall
             add_value = ((self.beta**2) * precision) + recall
-            mean = np.divide(mul_value, add_value + backend.epsilon())
+            mean = np.divide_no_nan(mul_value, add_value)
             score = mean * (1 + (self.beta**2))
 
         return aggregate_scores(
@@ -257,7 +229,7 @@ class FBetaScore(Metric):
 
 @synalinks_export("synalinks.metrics.F1Score")
 class F1Score(FBetaScore):
-    """Computes F-1 Score.
+    """Token F1 on text; use for extractive QA, not labels or booleans.
 
     Formula:
 
@@ -315,6 +287,7 @@ class F1Score(FBetaScore):
         self,
         average=None,
         name="f1_score",
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -328,6 +301,7 @@ class F1Score(FBetaScore):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )
 
     def get_config(self):
@@ -343,7 +317,7 @@ class F1Score(FBetaScore):
 
 @synalinks_export("synalinks.metrics.BinaryFBetaScore")
 class BinaryFBetaScore(FBetaScore):
-    """Computes F-Beta score on binary structures.
+    """F-beta on boolean fields; use for imbalanced yes/no labels, not text.
 
     Formula:
 
@@ -440,6 +414,7 @@ class BinaryFBetaScore(FBetaScore):
         beta=1.0,
         threshold=0.5,
         name="binary_fbeta_score",
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -453,6 +428,7 @@ class BinaryFBetaScore(FBetaScore):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )
         if not isinstance(threshold, float):
             raise ValueError(
@@ -482,7 +458,7 @@ class BinaryFBetaScore(FBetaScore):
         def convert_to_binary(x):
             if isinstance(x, bool):
                 return 1.0 if x is True else 0.0
-            elif isinstance(x, float):
+            elif isinstance(x, (int, float)):
                 return 1.0 if x > self.threshold else 0.0
             else:
                 raise ValueError(
@@ -492,56 +468,23 @@ class BinaryFBetaScore(FBetaScore):
 
         if y_true is None:
             return
-        y_true = tree.flatten(
-            tree.map_structure(lambda x: convert_to_binary(x), y_true.get_json())
-        )
-        # A failed prediction (`y_pred is None`) scores as an empty one.
-        y_pred = (
-            []
-            if y_pred is None
-            else tree.flatten(
-                tree.map_structure(lambda x: convert_to_binary(x), y_pred.get_json())
-            )
-        )
-        # Pred and gold structures can disagree on variable-length arrays;
-        # zero-pad to the longer leaf list so the element-wise products below
-        # never hit a broadcast error. A padded gold 0 makes an extra pred
-        # leaf a false positive; a padded pred 0 makes a missing leaf a false
-        # negative: unmatched leaves are penalized, not dropped.
-        size = max(len(y_true), len(y_pred))
-        y_true = np.convert_to_tensor(y_true + [0.0] * (size - len(y_true)))
-        y_pred = np.convert_to_tensor(y_pred + [0.0] * (size - len(y_pred)))
+        # A missing leaf counts as 0: a false positive or a false negative.
+        fields, y_true, y_pred = align_leaves(y_true, y_pred, fill=False)
+        y_true = np.convert_to_tensor([convert_to_binary(v) for v in y_true])
+        y_pred = np.convert_to_tensor([convert_to_binary(v) for v in y_pred])
 
         true_positives = y_pred * y_true
         false_positives = y_pred * (1 - y_true)
         false_negatives = (1 - y_pred) * y_true
         intermediate_weights = y_true
 
-        current_true_positives = self.state.get("true_positives")
-        if current_true_positives:
-            true_positives = ragged_add(current_true_positives, true_positives)
-
-        current_false_positives = self.state.get("false_positives")
-        if current_false_positives:
-            false_positives = ragged_add(current_false_positives, false_positives)
-
-        current_false_negatives = self.state.get("false_negatives")
-        if current_false_negatives:
-            false_negatives = ragged_add(current_false_negatives, false_negatives)
-
-        current_intermediate_weights = self.state.get("intermediate_weights")
-        if current_intermediate_weights:
-            intermediate_weights = ragged_add(
-                current_intermediate_weights, intermediate_weights
-            )
-
-        self.state.update(
-            {
-                "true_positives": true_positives.tolist(),
-                "false_positives": false_positives.tolist(),
-                "false_negatives": false_negatives.tolist(),
-                "intermediate_weights": intermediate_weights.tolist(),
-            }
+        accumulate(
+            self.state,
+            fields,
+            true_positives=true_positives,
+            false_positives=false_positives,
+            false_negatives=false_negatives,
+            intermediate_weights=intermediate_weights,
         )
 
     def get_config(self):
@@ -561,7 +504,7 @@ class BinaryFBetaScore(FBetaScore):
 
 @synalinks_export("synalinks.metrics.BinaryF1Score")
 class BinaryF1Score(BinaryFBetaScore):
-    """Computes F-1 Score on binary structures.
+    """F1 on boolean fields; use for imbalanced yes/no labels, not text.
 
     Formula:
 
@@ -622,6 +565,7 @@ class BinaryF1Score(BinaryFBetaScore):
         average=None,
         threshold=0.5,
         name="binary_f1_score",
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -636,6 +580,7 @@ class BinaryF1Score(BinaryFBetaScore):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )
 
     def get_config(self):
@@ -656,7 +601,7 @@ class BinaryF1Score(BinaryFBetaScore):
     ]
 )
 class CategoricalFBetaScore(FBetaScore):
-    """Computes F-Beta score on categorical (list / label) structures.
+    """F-beta on label sets; use for (multi-)label tasks, not free text.
 
     Formula:
 
@@ -756,6 +701,7 @@ class CategoricalFBetaScore(FBetaScore):
         beta=1.0,
         labels=None,
         name="categorical_fbeta_score",
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -769,6 +715,7 @@ class CategoricalFBetaScore(FBetaScore):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )
         if labels is not None:
             labels = [str(label) for label in labels]
@@ -799,6 +746,7 @@ class CategoricalFBetaScore(FBetaScore):
         false_negatives = []
         intermediate_weights = []
 
+        fields = self.labels if self.labels is not None else ["labels"]
         if self.labels is not None:
             y_true_set = {str(v) for v in y_true}
             y_pred_set = {str(v) for v in y_pred}
@@ -822,42 +770,21 @@ class CategoricalFBetaScore(FBetaScore):
             false_negatives.append(len(set(y_true_labels)) - len(common_labels))
             intermediate_weights.append(len(y_true_labels))
 
-        true_positives = np.convert_to_numpy(true_positives)
-        false_positives = np.convert_to_numpy(false_positives)
-        false_negatives = np.convert_to_numpy(false_negatives)
-        intermediate_weights = np.convert_to_numpy(intermediate_weights)
-
-        current_true_positives = self.state.get("true_positives")
-        if current_true_positives:
-            true_positives = ragged_add(current_true_positives, true_positives)
-
-        current_false_positives = self.state.get("false_positives")
-        if current_false_positives:
-            false_positives = ragged_add(current_false_positives, false_positives)
-
-        current_false_negatives = self.state.get("false_negatives")
-        if current_false_negatives:
-            false_negatives = ragged_add(current_false_negatives, false_negatives)
-
-        current_intermediate_weights = self.state.get("intermediate_weights")
-        if current_intermediate_weights:
-            intermediate_weights = ragged_add(
-                current_intermediate_weights, intermediate_weights
-            )
-
-        self.state.update(
-            {
-                "true_positives": true_positives.tolist(),
-                "false_positives": false_positives.tolist(),
-                "false_negatives": false_negatives.tolist(),
-                "intermediate_weights": intermediate_weights.tolist(),
-            }
+        accumulate(
+            self.state,
+            fields,
+            true_positives=true_positives,
+            false_positives=false_positives,
+            false_negatives=false_negatives,
+            intermediate_weights=intermediate_weights,
         )
 
     def result(self):
         res = super().result()
-        if self.labels is not None and self.average is None and isinstance(res, list):
-            return {label: score for label, score in zip(self.labels, res)}
+        if self.labels is not None and self.average is None:
+            # One label (or no update yet) gives a single float.
+            scores = res if isinstance(res, list) else [res] * len(self.labels)
+            return dict(zip(self.labels, scores))
         return res
 
     def get_config(self):
@@ -886,7 +813,7 @@ ListFBetaScore = CategoricalFBetaScore
     ]
 )
 class CategoricalF1Score(CategoricalFBetaScore):
-    """Computes F-1 Score on categorical (list / label) structures.
+    """F1 on label sets; use for (multi-)label tasks, not free text.
 
     Formula:
     ```python
@@ -958,6 +885,7 @@ class CategoricalF1Score(CategoricalFBetaScore):
         average=None,
         labels=None,
         name="categorical_f1_score",
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -972,6 +900,7 @@ class CategoricalF1Score(CategoricalFBetaScore):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )
 
     def get_config(self):

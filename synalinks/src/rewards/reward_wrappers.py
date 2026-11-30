@@ -5,16 +5,21 @@
 import warnings
 
 from synalinks.src import ops
+from synalinks.src import tree
 from synalinks.src.api_export import synalinks_export
+from synalinks.src.backend.common.json_utils import in_mask_json
+from synalinks.src.backend.common.json_utils import out_mask_json
+from synalinks.src.metrics.metric import mask_data_models
 from synalinks.src.rewards.reward import Reward
 from synalinks.src.rewards.reward import check_async_reward_fn
 from synalinks.src.saving import serialization_lib
 from synalinks.src.utils.python_utils import accepts_argument
+from synalinks.src.utils.python_utils import docstring_summary
 
 
 @synalinks_export("synalinks.rewards.RewardFunctionWrapper")
 class RewardFunctionWrapper(Reward):
-    """Wrap a stateless function into a `Reward`.
+    """Wrap a per-sample function as a Reward; bare functions in compile need none.
 
     You can use this to quickly build a reward from a function. The function needs
     to have the signature `fn(y_true, y_pred)` (add an `x` argument to also get
@@ -75,6 +80,7 @@ class RewardFunctionWrapper(Reward):
         fn,
         reduction="mean",
         name=None,
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -88,9 +94,12 @@ class RewardFunctionWrapper(Reward):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )
         check_async_reward_fn(fn, self.__class__.__name__)
         self.fn = fn
+        if description is None and type(self) is RewardFunctionWrapper:
+            self.description = docstring_summary(fn)
         self._fn_kwargs = kwargs
 
     async def call(self, y_true, y_pred, x=None):
@@ -173,7 +182,7 @@ async def judge_inputs(y_true, y_pred, x=None):
     ]
 )
 class ProgramAsJudge(Reward):
-    """Wrap a `Program` into a `Reward`.
+    """Use a Program as judge; for grading flows the built-in judges cannot express.
 
     You can use this to create advanced reward functions that use a Synalinks
     `Program`. The program returns a data model with a `reward` field, and
@@ -191,6 +200,12 @@ class ProgramAsJudge(Reward):
 
     `x` is `None` when the reward is called without it, so declare that input
     `optional=True` (and `y_true` too, to judge without a ground truth).
+
+    Masks name the fields as the judge sees them, prefixed by where they come
+    from: `input_` for the program's inputs, `output_` for its prediction and
+    `gold_` for the ground truth. `out_mask=["input_context"]` keeps a large
+    retrieved context away from the judge; `in_mask=["input_query",
+    "output_answer"]` shows it only the question and the answer.
 
     Example:
 
@@ -247,6 +262,7 @@ class ProgramAsJudge(Reward):
         program,
         reduction="mean",
         name=None,
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -259,8 +275,53 @@ class ProgramAsJudge(Reward):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )
         self.program = program
+        if description is None and type(self) is ProgramAsJudge:
+            self.description = program.description
+        for name in (in_mask or []) + (out_mask or []):
+            if not name.startswith(("input_", "output_", "gold_")):
+                warnings.warn(
+                    f"{self.__class__.__name__}: mask field {name!r} matches "
+                    "nothing: a judge's masks name prefixed fields, e.g. "
+                    f"'output_{name}' or 'input_{name}'.",
+                    stacklevel=2,
+                )
+
+    def mask(self, y_true, y_pred, x=None):
+        """Keep the top-level fields whose prefixed name (`gold_`, `output_`,
+        `input_`) passes the masks, on each side."""
+        masks = {
+            "in_mask": self.in_mask,
+            "in_mask_pattern": self.in_mask_pattern,
+            "out_mask": self.out_mask,
+            "out_mask_pattern": self.out_mask_pattern,
+        }
+        if not any(masks.values()):
+            return super().mask(y_true, y_pred, x)
+
+        def side(model, prefix):
+            if model is None:
+                return None
+            names = {f"{prefix}_{key}": key for key in model.get_json()}
+            kept = dict.fromkeys(names)
+            if self.in_mask or self.in_mask_pattern:
+                kept = in_mask_json(
+                    kept, self.in_mask, self.in_mask_pattern, recursive=False
+                )
+            if self.out_mask or self.out_mask_pattern:
+                kept = out_mask_json(
+                    kept, self.out_mask, self.out_mask_pattern, recursive=False
+                )
+            return model.in_mask(mask=[names[key] for key in kept], recursive=False)
+
+        y_true, y_pred, x = (mask_data_models(v) for v in (y_true, y_pred, x))
+        return (
+            tree.map_structure(lambda m: side(m, "gold"), y_true),
+            tree.map_structure(lambda m: side(m, "output"), y_pred),
+            tree.map_structure(lambda m: side(m, "input"), x),
+        )
 
     async def close(self):
         """Close the judge's program: an agent judge's sandbox, say. Idempotent."""
@@ -286,17 +347,17 @@ class ProgramAsJudge(Reward):
             result = await self.program(y_pred, y_true=y_true, **kwargs)
         else:
             result = await self.program([y_true, y_pred], **kwargs)
-        if result is None:
+        if result is None or result.get("reward") is None:
             warnings.warn(
-                f"{self.__class__.__name__}: judge program returned None "
-                "(likely an LLM / provider failure). Scoring this sample as "
+                f"{self.__class__.__name__}: judge program returned None or no "
+                "reward (likely an LLM / provider failure). Scoring this sample as "
                 "0.0 and continuing. Check the underlying language model "
                 "and structured-output configuration.",
                 RuntimeWarning,
                 stacklevel=2,
             )
             return 0.0
-        return float(result.get("reward", 0.0))
+        return float(result.get("reward"))
 
     def get_config(self):
         config = super().get_config()
