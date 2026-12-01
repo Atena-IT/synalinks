@@ -108,9 +108,13 @@ def default_rubrics_prompt_template():
 
 
 def normalize_rubric_name(name):
-    """Normalize a rubric name into a JSON property name."""
+    """Normalize a rubric name into a JSON property name.
+
+    A name the grade sheet already uses (`critique`, `reward`) or that starts
+    with a digit is prefixed with `criterion_`.
+    """
     name = to_snake_case(str(name).strip())
-    if not name or name[0].isdigit():
+    if not name or name[0].isdigit() or name in ("critique", "reward"):
         name = f"criterion_{name}" if name else "criterion"
     return name
 
@@ -146,8 +150,10 @@ class Rubric(DataModel):
     @field_validator("weight")
     @classmethod
     def _check_weight(cls, weight):
-        if weight <= 0:
-            raise ValueError(f"Rubric weight is {weight}; weights must be positive.")
+        if not 0 < weight < float("inf"):  # Also rejects NaN.
+            raise ValueError(
+                f"Rubric weight is {weight}; weights must be positive and finite."
+            )
         return weight
 
 
@@ -440,7 +446,7 @@ class RubricsAsJudgeProgram(Module):
     ]
 )
 class RubricsAsJudge(ProgramAsJudge):
-    """Grade an answer against named criteria and combine them by weight.
+    """LM grades weighted criteria; use for multi-aspect quality, not one check.
 
     Args:
         language_model (LanguageModel): The language model that grades.
@@ -477,6 +483,7 @@ class RubricsAsJudge(ProgramAsJudge):
         score_type=None,
         reduction="mean",
         name="rubrics_as_judge",
+        description=None,
         in_mask=None,
         out_mask=None,
         in_mask_pattern=None,
@@ -500,4 +507,5 @@ class RubricsAsJudge(ProgramAsJudge):
             out_mask=out_mask,
             in_mask_pattern=in_mask_pattern,
             out_mask_pattern=out_mask_pattern,
+            description=description,
         )

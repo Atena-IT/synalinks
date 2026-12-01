@@ -1,6 +1,5 @@
 # License Apache 2.0: (c) 2025-2026 Yoan Sallami (Synalinks Team)
 
-from synalinks.src import backend
 from synalinks.src import tree
 from synalinks.src.backend.common import numpy as np
 from synalinks.src.backend.common.op_scope import read_phase_wall_clock_s
@@ -27,7 +26,8 @@ def model_holders(program):
 
     That is every module of the program, plus the modules of its compiled
     reward: a judge's model (e.g. the one of `RubricsAsJudge`) runs during the
-    reward phase, so its counters belong to the program's run too. The same
+    reward phase, so its counters belong to the program's run too, as do the
+    models of its compiled metrics' rewards (e.g. a `PassAtK` judge). The same
     holds for the compiled optimizer (e.g. `OMEGA`'s language and embedding
     models, and its mutation/crossover programs) during the optimizer phase.
 
@@ -40,11 +40,16 @@ def model_holders(program):
     holders = []
     if hasattr(program, "_flatten_modules"):
         holders.extend(program._flatten_modules(include_self=True, recursive=True))
+    seen = set()
     compile_reward = getattr(program, "_compile_reward", None)
     if compile_reward is not None:
-        seen = set()
         for reward in tree.flatten(getattr(compile_reward, "_user_reward", None)):
             _reward_holders(reward, holders, seen)
+    compile_metrics = getattr(program, "_compile_metrics", None)
+    for metric in tree.flatten(getattr(compile_metrics, "_user_metrics", None)):
+        # A metric's reward (e.g. a `PassAtK` judge) runs in the reward phase.
+        reward = getattr(metric, "reward", None) or getattr(metric, "_fn", None)
+        _reward_holders(reward, holders, seen)
     optimizer = getattr(program, "_optimizer", None)
     if optimizer is not None:
         holders.append(optimizer)
@@ -70,12 +75,11 @@ def aggregate_scores(score, average, axis, intermediate_weights=None):
             `average=None`.
     """
     score = np.convert_to_tensor(score)
+    if average is not None and np.convert_to_numpy(score).size == 0:
+        return 0.0  # No field scored yet: the mean of nothing is not NaN.
     if average == "weighted":
-        weights = np.divide(
-            intermediate_weights,
-            np.sum(intermediate_weights) + backend.epsilon(),
-        )
-        score = np.sum(score * weights)
+        weights = np.convert_to_tensor(intermediate_weights)
+        score = np.divide_no_nan(np.sum(score * weights), np.sum(weights))
     elif average is not None:  # [micro, macro]
         score = np.mean(score, axis)
     # numpy 1.25+ deprecates float() on a >0-D array even when size == 1.
@@ -88,9 +92,9 @@ def aggregate_scores(score, average, axis, intermediate_weights=None):
 def collect_models(program, model_types, attrs):
     """Return every unique model of `model_types` that a program runs.
 
-    Walks `model_holders(program)`, reads each attribute in `attrs` (and the
-    holder itself) and follows each model's `fallback` chain, preserving
-    order.
+    Walks `model_holders(program)`, reads each attribute in `attrs` on the
+    holder and on its `knowledge_base` (and the holder itself) and follows
+    each model's `fallback` chain, preserving order.
 
     Args:
         program (Program): The program to walk.
@@ -103,7 +107,10 @@ def collect_models(program, model_types, attrs):
     models = []
     seen = set()
     for holder in model_holders(program):
-        for model in [getattr(holder, attr, None) for attr in attrs] + [holder]:
+        # A knowledge base is not a module: read it through its holder.
+        owners = [holder, getattr(holder, "knowledge_base", None)]
+        candidates = [getattr(owner, attr, None) for owner in owners for attr in attrs]
+        for model in candidates + [holder]:
             while isinstance(model, model_types) and id(model) not in seen:
                 seen.add(id(model))
                 models.append(model)
@@ -175,8 +182,8 @@ class ModelOperationalMetric(Metric):
     _tracked_suffixes = ()
     direction = "down"
 
-    def __init__(self, name=None):
-        super().__init__(name=name)
+    def __init__(self, name=None, description=None):
+        super().__init__(name=name, description=description)
         self._models = []
         self._baselines = {suffix: 0 for suffix in self._tracked_suffixes}
         self._wall_baseline = 0.0
@@ -222,4 +229,4 @@ class ModelOperationalMetric(Metric):
         raise NotImplementedError
 
     def get_config(self):
-        return {"name": self.name}
+        return {"name": self.name, "description": self.description}
