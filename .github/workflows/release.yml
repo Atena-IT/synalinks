@@ -1,0 +1,153 @@
+# Builds atena-synalinks (Atena's fork of synalinks, imported as `synalinks`) and
+# publishes it with Trusted Publishing (OIDC): no token or secret is stored anywhere.
+# PyPI and TestPyPI trust this file, in this repository, deploying from the `pypi`
+# or `testpypi` environment.
+#   - Run workflow (Actions → Release): version plus .devN, N the run number,
+#     published to TestPyPI.
+#   - A published pre-release (vX.Y.Z.postNrcM or similar): TestPyPI.
+#   - A published release (vX.Y.Z.postN): PyPI. The tag must match the version
+#     in synalinks/src/version.py.
+# Whichever index it went to, `verify` then installs that exact version on a
+# fresh runner and checks the fork's API is there.
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - name: Dev version
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          base=$(python3 -c "import re;print(re.search(r'__version__ = \"(.+)\"', open('synalinks/src/version.py').read())[1])")
+          sed -i "s/__version__ = \".*\"/__version__ = \"${base}.dev${GITHUB_RUN_NUMBER}\"/" synalinks/src/version.py
+      - name: Version
+        id: version
+        run: |
+          version=$(python3 -c "import re;print(re.search(r'__version__ = \"(.+)\"', open('synalinks/src/version.py').read())[1])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Tag matches version
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "${TAG#v}" != "$VERSION" ]; then
+            echo "::error::Release tag $TAG does not match synalinks/src/version.py ($VERSION)."
+            exit 1
+          fi
+      - name: Build
+        run: uv build
+      - name: Check
+        run: uvx twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          retention-days: 30
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: build
+    if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/atena-synalinks/${{ needs.build.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/atena-synalinks/${{ needs.build.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  verify:
+    name: Install and check
+    needs: [build, publish-testpypi, publish-pypi]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.publish-testpypi.result == 'success' || needs.publish-pypi.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      INDEX: ${{ needs.publish-pypi.result == 'success' && 'pypi' || 'testpypi' }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # An index serves a new upload a little after it takes it: try for 5 minutes.
+      # From TestPyPI, the wheel alone; its dependencies come from PyPI.
+      - name: Install
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          pip="$RUNNER_TEMP/venv/bin/pip"
+          for attempt in $(seq 30); do
+            if [ "$INDEX" = testpypi ]; then
+              "$pip" download --no-cache-dir --no-deps --only-binary :all: -d wheel \
+                -i https://test.pypi.org/simple/ "atena-synalinks==$VERSION" && break
+            else
+              "$pip" install --no-cache-dir "atena-synalinks==$VERSION" && break
+            fi
+            if [ "$attempt" = 30 ]; then
+              echo "::error::atena-synalinks $VERSION is not on $INDEX after 5 minutes."
+              exit 1
+            fi
+            sleep 10
+          done
+          if [ "$INDEX" = testpypi ]; then
+            "$pip" install wheel/atena_synalinks-*.whl
+          fi
+      # The point of the fork: the API Open Arena needs must be in the published package.
+      - name: Check
+        run: |
+          python - <<'EOF'
+          import importlib.metadata, os, synalinks
+          installed = importlib.metadata.version("atena-synalinks")
+          assert installed == os.environ["VERSION"], installed
+          assert synalinks.__version__ == installed, synalinks.__version__
+          assert callable(synalinks.hooks.call_span)
+          assert callable(synalinks.hooks.set_call_output)
+          print("atena-synalinks", installed, "OK")
+          EOF

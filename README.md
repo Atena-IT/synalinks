@@ -1,7 +1,12 @@
+> [!NOTE]
+> **atena-synalinks** is Atena's fork of [Synalinks](https://github.com/SynaLinks/synalinks), with modifications, published so that
+> [Open Arena](https://github.com/Atena-IT/open-arena) can be installed from PyPI. It is imported as `synalinks`:
+> do not install it in the same environment as the original `synalinks` package. It will be retired once its changes ship in an upstream release.
+
 <div align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="img/synalinks-dark.svg">
-  <img height="200" alt="Synalinks" src="img/synalinks-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Atena-IT/synalinks/main/img/synalinks-dark.svg">
+  <img height="200" alt="Synalinks" src="https://raw.githubusercontent.com/Atena-IT/synalinks/main/img/synalinks-light.svg">
 </picture>
 </div>
 
