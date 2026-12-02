@@ -129,7 +129,7 @@ def _priced(model, usage, cost):
     if cost or not usage:
         return cost
     try:
-        return sum(
+        listed = sum(
             litellm.cost_per_token(
                 model=model,
                 prompt_tokens=_to_int(_safe_get(usage, "prompt_tokens")),
@@ -138,6 +138,7 @@ def _priced(model, usage, cost):
         )
     except Exception:  # noqa: BLE001
         return cost  # A model litellm has no price for.
+    return listed or cost  # A free model keeps what the provider said, none included.
 
 
 # Long-tail Usage fields we sum into `<phase>_cumulated_details` for
