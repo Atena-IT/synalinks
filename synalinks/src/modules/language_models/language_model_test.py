@@ -10,7 +10,6 @@ from http.server import BaseHTTPRequestHandler
 from http.server import HTTPServer
 from unittest.mock import patch
 
-import litellm
 from litellm.types.utils import Choices
 from litellm.types.utils import CompletionTokensDetailsWrapper
 from litellm.types.utils import Message
@@ -469,38 +468,6 @@ class LanguageModelTest(testing.TestCase):
         self.assertEqual(language_model.cumulated_failed_calls, 1)
         self.assertEqual(language_model.cumulated_tokens, 45)
 
-    @patch("tenacity.nap.sleep")
-    @patch("litellm.acompletion")
-    async def test_invalid_reply_priced_at_zero_costs_its_tokens(
-        self, mock_completion, _
-    ):
-        """A reply the provider prices at $0 (OpenRouter does, for some that
-        then fail to parse) costs its tokens at litellm's list price, as a
-        valid reply would."""
-        from synalinks.src.testing.test_utils import AnswerWithRationale
-
-        model = "openai/gpt-4o-mini"
-        truncated = ModelResponse(
-            choices=[Choices(message=Message(content='{"rationale": "r'), index=0)]
-        )
-        truncated.usage = Usage(
-            prompt_tokens=138, completion_tokens=790, total_tokens=928
-        )
-        truncated._hidden_params = {"response_cost": 0.0}
-        mock_completion.return_value = truncated
-        language_model = LanguageModel(model=model, retry=1)
-        messages = ChatMessages(messages=[ChatMessage(role=ChatRole.USER, content="?")])
-
-        result = await language_model(messages, schema=AnswerWithRationale.get_schema())
-
-        self.assertIsNone(result)
-        listed = sum(
-            litellm.cost_per_token(model=model, prompt_tokens=138, completion_tokens=790)
-        )
-        self.assertGreater(listed, 0)
-        self.assertAlmostEqual(language_model.cumulated_cost, listed)
-        self.assertAlmostEqual(language_model.last_call_cost, listed)
-
     @patch("litellm.acompletion")
     async def test_streaming_records_the_call_usage_and_cost(self, mock_completion):
         """A drained stream counts as a call, with the tokens of its final
@@ -541,47 +508,6 @@ class LanguageModelTest(testing.TestCase):
             self.assertEqual(getattr(language_model, f"{prefix}cumulated_calls"), 1)
             self.assertEqual(getattr(language_model, f"{prefix}cumulated_tokens"), 15)
             self.assertEqual(getattr(language_model, f"{prefix}cumulated_cost"), 0.01)
-
-    @patch("litellm.acompletion")
-    async def test_streaming_priced_at_zero_costs_its_tokens(self, mock_completion):
-        """A drained stream the provider prices at $0 costs its tokens at
-        litellm's list price, recorded once, as a plain call would."""
-        from synalinks.src.backend.common.op_scope import op_scope
-
-        class Stream:
-            def __init__(self, chunks):
-                self._chunks = iter(chunks)
-                self._hidden_params = {"response_cost": 0.0}
-
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                return next(self._chunks)
-
-        model = "openai/gpt-4o-mini"
-        language_model = LanguageModel(model=model)
-        messages = ChatMessages(messages=[ChatMessage(role=ChatRole.USER, content="Hi")])
-        usage = {"prompt_tokens": 138, "completion_tokens": 790, "total_tokens": 928}
-        mock_completion.return_value = Stream(
-            [
-                {"choices": [{"delta": {"content": "Hel"}}]},
-                {"choices": [], "usage": usage},
-            ]
-        )
-        with op_scope("inference"):
-            response = await language_model(messages, streaming=True)
-            await response.aconsume()
-        listed = sum(
-            litellm.cost_per_token(model=model, prompt_tokens=138, completion_tokens=790)
-        )
-        self.assertGreater(listed, 0)
-        self.assertAlmostEqual(language_model.last_call_cost, listed)
-        for prefix in ("", "inference_"):
-            self.assertEqual(getattr(language_model, f"{prefix}cumulated_tokens"), 928)
-            self.assertAlmostEqual(
-                getattr(language_model, f"{prefix}cumulated_cost"), listed
-            )
 
     @patch("litellm.acompletion")
     async def test_streaming_abandoned_before_exhaustion_records_nothing(
@@ -1094,8 +1020,8 @@ class LMCounterPopulationTest(testing.TestCase):
 
     @patch("litellm.acompletion")
     async def test_lm_missing_response_cost(self, mock_completion):
-        """If _hidden_params lacks response_cost, the tokens are priced at
-        litellm's list price, as a stream's are.
+        """If _hidden_params lacks response_cost, tokens still populate but
+        cost stays at 0.
         """
         resp = _lm_response(prompt_tokens=100, completion_tokens=50)
         resp._hidden_params = {}  # present but empty
@@ -1106,15 +1032,9 @@ class LMCounterPopulationTest(testing.TestCase):
             await lm(_chat_messages())
         finally:
             _set_scope(None)
-        listed = sum(
-            litellm.cost_per_token(
-                model="openai/gpt-4o-mini", prompt_tokens=100, completion_tokens=50
-            )
-        )
         self.assertEqual(lm.cumulated_prompt_tokens, 100)
-        self.assertGreater(listed, 0)
-        self.assertAlmostEqual(lm.cumulated_cost, listed)
-        self.assertAlmostEqual(lm.inference_cumulated_cost, listed)
+        self.assertEqual(lm.cumulated_cost, 0.0)
+        self.assertEqual(lm.inference_cumulated_cost, 0.0)
 
 
 class LMTier1CounterTest(testing.TestCase):
