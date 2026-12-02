@@ -543,6 +543,47 @@ class LanguageModelTest(testing.TestCase):
             self.assertEqual(getattr(language_model, f"{prefix}cumulated_cost"), 0.01)
 
     @patch("litellm.acompletion")
+    async def test_streaming_priced_at_zero_costs_its_tokens(self, mock_completion):
+        """A drained stream the provider prices at $0 costs its tokens at
+        litellm's list price, recorded once, as a plain call would."""
+        from synalinks.src.backend.common.op_scope import op_scope
+
+        class Stream:
+            def __init__(self, chunks):
+                self._chunks = iter(chunks)
+                self._hidden_params = {"response_cost": 0.0}
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self._chunks)
+
+        model = "openai/gpt-4o-mini"
+        language_model = LanguageModel(model=model)
+        messages = ChatMessages(messages=[ChatMessage(role=ChatRole.USER, content="Hi")])
+        usage = {"prompt_tokens": 138, "completion_tokens": 790, "total_tokens": 928}
+        mock_completion.return_value = Stream(
+            [
+                {"choices": [{"delta": {"content": "Hel"}}]},
+                {"choices": [], "usage": usage},
+            ]
+        )
+        with op_scope("inference"):
+            response = await language_model(messages, streaming=True)
+            await response.aconsume()
+        listed = sum(
+            litellm.cost_per_token(model=model, prompt_tokens=138, completion_tokens=790)
+        )
+        self.assertGreater(listed, 0)
+        self.assertAlmostEqual(language_model.last_call_cost, listed)
+        for prefix in ("", "inference_"):
+            self.assertEqual(getattr(language_model, f"{prefix}cumulated_tokens"), 928)
+            self.assertAlmostEqual(
+                getattr(language_model, f"{prefix}cumulated_cost"), listed
+            )
+
+    @patch("litellm.acompletion")
     async def test_streaming_abandoned_before_exhaustion_records_nothing(
         self, mock_completion
     ):
