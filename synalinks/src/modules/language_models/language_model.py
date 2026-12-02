@@ -118,6 +118,28 @@ def _to_int(v):
         return 0
 
 
+def _priced(model, usage, cost):
+    """The call's cost: the provider's, or its tokens at litellm's list price when it
+    reported none or $0 for them (OpenRouter reports $0 for some replies that then
+    fail to parse, although they are billed).
+
+    shortcut: list price on prompt and completion tokens only (no cache discount),
+    as streams always did; pass the usage object if cached prompts matter here.
+    """
+    if cost or not usage:
+        return cost
+    try:
+        return sum(
+            litellm.cost_per_token(
+                model=model,
+                prompt_tokens=_to_int(_safe_get(usage, "prompt_tokens")),
+                completion_tokens=_to_int(_safe_get(usage, "completion_tokens")),
+            )
+        )
+    except Exception:  # noqa: BLE001
+        return cost  # A model litellm has no price for.
+
+
 # Long-tail Usage fields we sum into `<phase>_cumulated_details` for
 # introspection (no dedicated metric; read via `lm.<phase>_cumulated_details`).
 _PROMPT_DETAIL_KEYS = (
@@ -1621,9 +1643,13 @@ class LanguageModel(Module):
                 if hasattr(response, "_hidden_params"):
                     if "response_cost" in response._hidden_params:
                         response_cost = response._hidden_params["response_cost"]
-                        if response_cost is not None:
-                            self.last_call_cost = response_cost
                 # A stream's iterator records its usage once it completes.
+                if not streaming:
+                    response_cost = _priced(
+                        self.model, response.get("usage"), response_cost
+                    )
+                if response_cost is not None:
+                    self.last_call_cost = response_cost
                 if not streaming:
                     self._record_usage(
                         response.get("usage"),
@@ -2101,17 +2127,7 @@ class StreamingIterator:
         if cost is None:
             hidden = getattr(self._iterator, "_hidden_params", None) or {}
             cost = hidden.get("response_cost")
-        if cost is None and self._usage:
-            try:
-                cost = sum(
-                    litellm.cost_per_token(
-                        model=lm.model,
-                        prompt_tokens=int(self._usage.get("prompt_tokens") or 0),
-                        completion_tokens=int(self._usage.get("completion_tokens") or 0),
-                    )
-                )
-            except Exception:  # noqa: BLE001
-                cost = None  # A model litellm has no price for.
+        cost = _priced(lm.model, self._usage, cost)
         if cost is not None:
             lm.last_call_cost = cost
         lm._record_usage(
