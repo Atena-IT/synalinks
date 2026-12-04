@@ -1,8 +1,13 @@
 # License Apache 2.0: (c) 2025-2026 Yoan Sallami (Synalinks Team)
 
 import base64
+import contextlib
+import functools
 import os
+import socket
 from unittest import mock
+
+import httpx
 
 from synalinks.src import testing
 from synalinks.src.backend.pydantic.common import ChatMessage
@@ -19,7 +24,36 @@ _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _SAMPLE_IMAGE = os.path.join(_THIS_DIR, "..", "..", "..", "..", "guides", "traced_qa.png")
 allow_media_root(os.path.dirname(_SAMPLE_IMAGE))
 
+# A public address (example.com's), for hosts the tests resolve without a network.
+_PUBLIC = "93.184.215.14"
 
+
+def _resolving(hosts):
+    """Patch DNS: each host in `hosts` resolves to its address; any other fails."""
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        if host not in hosts:
+            raise socket.gaierror(socket.EAI_NONAME, "not known")
+        family = socket.AF_INET6 if ":" in hosts[host] else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 6, "", (hosts[host], port))]
+
+    return mock.patch("socket.getaddrinfo", getaddrinfo)
+
+
+@contextlib.contextmanager
+def _serving(handler):
+    """Both httpx clients answer through `handler(request)`; DNS is the caller's."""
+    transport = httpx.MockTransport(handler)
+    with (
+        mock.patch("httpx.Client", functools.partial(httpx.Client, transport=transport)),
+        mock.patch(
+            "httpx.AsyncClient", functools.partial(httpx.AsyncClient, transport=transport)
+        ),
+    ):
+        yield
+
+
+@contextlib.contextmanager
 def _patched_httpx(content, content_type="image/png"):
     """Patch `httpx.Client` (sync, construction-time) with a fixed-bytes stub."""
 
@@ -27,6 +61,7 @@ def _patched_httpx(content, content_type="image/png"):
         def __init__(self):
             self.content = content
             self.headers = {"content-type": content_type}
+            self.has_redirect_location = False
 
         def raise_for_status(self):
             pass
@@ -41,12 +76,14 @@ def _patched_httpx(content, content_type="image/png"):
         def __exit__(self, *a):
             return False
 
-        def get(self, url):
+        def get(self, url, **kwargs):
             return _Resp()
 
-    return mock.patch("httpx.Client", _Client)
+    with mock.patch("httpx.Client", _Client), _resolving({"x": _PUBLIC}):
+        yield
 
 
+@contextlib.contextmanager
 def _patched_async_httpx(content, content_type="image/png"):
     """Patch `httpx.AsyncClient` (per-batch resolver) with a fixed-bytes stub."""
 
@@ -54,6 +91,7 @@ def _patched_async_httpx(content, content_type="image/png"):
         def __init__(self):
             self.content = content
             self.headers = {"content-type": content_type}
+            self.has_redirect_location = False
 
         def raise_for_status(self):
             pass
@@ -68,10 +106,11 @@ def _patched_async_httpx(content, content_type="image/png"):
         async def __aexit__(self, *a):
             return False
 
-        async def get(self, url):
+        async def get(self, url, **kwargs):
             return _Resp()
 
-    return mock.patch("httpx.AsyncClient", _AClient)
+    with mock.patch("httpx.AsyncClient", _AClient), _resolving({"x": _PUBLIC}):
+        yield
 
 
 class MediaContentPartTest(testing.TestCase):
@@ -318,3 +357,129 @@ class MultimodalDatasetRoundTripTest(testing.TestCase):
             wire[0]["content"][1]["image_url"]["url"],
             f"data:image/png;base64,{expected}",
         )
+
+
+class MediaUrlAddressTest(testing.TestCase):
+    """A media URL from data reaches public addresses only (SSRF)."""
+
+    def setUp(self):
+        super().setUp()
+        self.seen = []
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("SYNALINKS_ALLOW_PRIVATE_MEDIA", None)
+
+    def _answer(self, routes):
+        """A handler answering each `Host` from `routes`: bytes, or a redirect URL."""
+
+        def handler(request):
+            self.seen.append(request)
+            answer = routes[request.headers["host"]]
+            if isinstance(answer, str):
+                return httpx.Response(302, headers={"location": answer})
+            return httpx.Response(
+                200, content=answer, headers={"content-type": "image/png"}
+            )
+
+        return handler
+
+    async def _resolve(self, url):
+        part = {"type": "image_url", "image_url": {"url": url}}
+        await resolve_content_media([{"role": "user", "content": [part]}])
+        return part["image_url"]["url"]
+
+    async def test_private_loopback_link_local_and_cluster_hosts_are_refused(self):
+        for address in (
+            "127.0.0.1",
+            "10.0.3.7",  # a cluster Service name such as `arena-mlflow`
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ):
+            with self.subTest(address=address):
+                with _resolving({"arena-mlflow": address}), _serving(self._answer({})):
+                    with self.assertRaises(PermissionError):
+                        await self._resolve("http://arena-mlflow:5000/mlflow/ajax-api/")
+                self.assertEqual(self.seen, [])
+
+    async def test_a_name_that_does_not_resolve_is_refused(self):
+        with _resolving({}), _serving(self._answer({})):
+            with self.assertRaises(PermissionError):
+                await self._resolve("https://nowhere.invalid/cat.png")
+        self.assertEqual(self.seen, [])
+
+    async def test_a_public_host_is_fetched_from_the_address_checked(self):
+        with (
+            _resolving({"img.example.com": _PUBLIC}),
+            _serving(self._answer({"img.example.com": b"\x89PNG"})),
+        ):
+            url = await self._resolve("https://img.example.com/cat.png?s=1")
+        self.assertEqual(
+            url, "data:image/png;base64," + base64.b64encode(b"\x89PNG").decode()
+        )
+        (request,) = self.seen
+        self.assertEqual(str(request.url), f"https://{_PUBLIC}/cat.png?s=1")
+        self.assertEqual(request.headers["host"], "img.example.com")
+        self.assertEqual(request.extensions["sni_hostname"], "img.example.com")
+
+    async def test_a_redirect_into_a_private_address_is_refused(self):
+        routes = {"img.example.com": "http://169.254.169.254/latest/meta-data/"}
+        hosts = {"img.example.com": _PUBLIC, "169.254.169.254": "169.254.169.254"}
+        with _resolving(hosts), _serving(self._answer(routes)):
+            with self.assertRaises(PermissionError):
+                await self._resolve("https://img.example.com/cat.png")
+        self.assertEqual(len(self.seen), 1)
+
+    async def test_a_redirect_to_a_public_host_is_checked_and_followed(self):
+        routes = {
+            "img.example.com": "https://cdn.example.net/cat.png",
+            "cdn.example.net": b"\x89PNG",
+        }
+        hosts = {"img.example.com": _PUBLIC, "cdn.example.net": "93.184.215.15"}
+        with _resolving(hosts), _serving(self._answer(routes)):
+            url = await self._resolve("https://img.example.com/cat.png")
+        self.assertTrue(url.startswith("data:image/png;base64,"))
+        self.assertEqual(str(self.seen[1].url), "https://93.184.215.15/cat.png")
+
+    async def test_a_redirect_loop_stops(self):
+        routes = {"img.example.com": "https://img.example.com/again"}
+        with _resolving({"img.example.com": _PUBLIC}), _serving(self._answer(routes)):
+            with self.assertRaises(httpx.TooManyRedirects):
+                await self._resolve("https://img.example.com/cat.png")
+
+    async def test_a_data_uri_is_never_fetched(self):
+        with _resolving({}), _serving(self._answer({})):
+            self.assertEqual(
+                await self._resolve("data:image/png;base64,AAAA"),
+                "data:image/png;base64,AAAA",
+            )
+        self.assertEqual(self.seen, [])
+
+    async def test_allow_private_media_lifts_the_rule(self):
+        os.environ["SYNALINKS_ALLOW_PRIVATE_MEDIA"] = "1"
+        with _resolving({}), _serving(self._answer({"arena-mlflow:5000": b"\x89PNG"})):
+            url = await self._resolve("http://arena-mlflow:5000/img.png")
+        self.assertTrue(url.startswith("data:image/png;base64,"))
+        self.assertEqual(str(self.seen[0].url), "http://arena-mlflow:5000/img.png")
+
+    def test_construction_time_fetch_is_checked_too(self):
+        with _resolving({"meta": "169.254.169.254"}), _serving(self._answer({})):
+            with self.assertRaises(PermissionError):
+                Image(url="http://meta/latest/meta-data/")
+            with self.assertRaises(PermissionError):
+                Audio(url="http://meta/a.wav", format="wav")
+        self.assertEqual(self.seen, [])
+
+    def test_construction_time_fetch_follows_a_public_redirect(self):
+        routes = {
+            "img.example.com": "https://cdn.example.net/cat.png",
+            "cdn.example.net": b"\x89PNG",
+        }
+        hosts = {"img.example.com": _PUBLIC, "cdn.example.net": _PUBLIC}
+        with _resolving(hosts), _serving(self._answer(routes)):
+            image = Image(url="https://img.example.com/cat.png")
+        self.assertEqual(image.data, base64.b64encode(b"\x89PNG").decode())
