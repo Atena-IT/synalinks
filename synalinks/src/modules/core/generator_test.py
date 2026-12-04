@@ -79,6 +79,7 @@ class GeneratorModuleTest(testing.TestCase):
         class _Resp:
             content = png
             headers = {"content-type": "image/png"}
+            has_redirect_location = False
 
             def raise_for_status(self):
                 pass
@@ -93,13 +94,18 @@ class GeneratorModuleTest(testing.TestCase):
             def __exit__(self, *a):
                 return False
 
-            def get(self, url):
+            def get(self, url, **kwargs):
                 return _Resp()
 
         # The image is fetched and inlined at construction (see backend.media),
         # so the content list reaching the chat path is already a base64
         # `data:` URI alongside the text part.
-        with patch("httpx.Client", _Client):
+        # example.com resolved to its public address, without a network.
+        public = [(2, 1, 6, "", ("93.184.215.14", 80))]
+        with (
+            patch("httpx.Client", _Client),
+            patch("socket.getaddrinfo", lambda *a, **k: public),
+        ):
             image = Image(url="http://example.com/cat.png")
 
         msgs = Generator(
