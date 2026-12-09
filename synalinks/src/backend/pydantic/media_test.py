@@ -10,6 +10,7 @@ from unittest import mock
 import httpx
 
 from synalinks.src import testing
+from synalinks.src.backend.pydantic import media
 from synalinks.src.backend.pydantic.common import ChatMessage
 from synalinks.src.backend.pydantic.common import ChatMessages
 from synalinks.src.backend.pydantic.media import _SOURCE_KEY
@@ -55,61 +56,15 @@ def _serving(handler):
 
 @contextlib.contextmanager
 def _patched_httpx(content, content_type="image/png"):
-    """Patch `httpx.Client` (sync, construction-time) with a fixed-bytes stub."""
+    """Every media fetch, construction-time or per-batch, answers `content`; host
+    `x` is public."""
 
-    class _Resp:
-        def __init__(self):
-            self.content = content
-            self.headers = {"content-type": content_type}
-            self.has_redirect_location = False
+    def handler(request):
+        return httpx.Response(
+            200, content=content, headers={"content-type": content_type}
+        )
 
-        def raise_for_status(self):
-            pass
-
-    class _Client:
-        def __init__(self, *a, **k):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def get(self, url, **kwargs):
-            return _Resp()
-
-    with mock.patch("httpx.Client", _Client), _resolving({"x": _PUBLIC}):
-        yield
-
-
-@contextlib.contextmanager
-def _patched_async_httpx(content, content_type="image/png"):
-    """Patch `httpx.AsyncClient` (per-batch resolver) with a fixed-bytes stub."""
-
-    class _Resp:
-        def __init__(self):
-            self.content = content
-            self.headers = {"content-type": content_type}
-            self.has_redirect_location = False
-
-        def raise_for_status(self):
-            pass
-
-    class _AClient:
-        def __init__(self, *a, **k):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def get(self, url, **kwargs):
-            return _Resp()
-
-    with mock.patch("httpx.AsyncClient", _AClient), _resolving({"x": _PUBLIC}):
+    with _serving(handler), _resolving({"x": _PUBLIC}):
         yield
 
 
@@ -255,7 +210,7 @@ class ResolveContentMediaTest(testing.TestCase):
 
     async def test_http_image_ref_is_downloaded_and_inlined(self):
         part = {"type": "image_url", "image_url": {"url": "http://x/y.png"}}
-        with _patched_async_httpx(b"\x89PNG\r\n\x1a\n"):
+        with _patched_httpx(b"\x89PNG\r\n\x1a\n"):
             await resolve_content_media([{"role": "user", "content": [part]}])
         expected = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
         self.assertEqual(part["image_url"]["url"], f"data:image/png;base64,{expected}")
@@ -287,7 +242,7 @@ class ResolveContentMediaTest(testing.TestCase):
             "type": "input_audio",
             "input_audio": {"format": "wav", "url": "http://x/a.wav"},
         }
-        with _patched_async_httpx(b"RIFFxxxx", content_type="audio/wav"):
+        with _patched_httpx(b"RIFFxxxx", content_type="audio/wav"):
             await resolve_content_media([{"role": "user", "content": [part]}])
         audio = part["input_audio"]
         self.assertEqual(sorted(audio.keys()), ["data", "format"])
@@ -350,7 +305,7 @@ class MultimodalDatasetRoundTripTest(testing.TestCase):
 
         # The batch is resolved only when it is about to be sent to the LM.
         wire = [m.model_dump() for m in msgs.messages]
-        with _patched_async_httpx(b"\x89PNG\r\n\x1a\n"):
+        with _patched_httpx(b"\x89PNG\r\n\x1a\n"):
             await resolve_content_media(wire)
         expected = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
         self.assertEqual(
@@ -483,3 +438,16 @@ class MediaUrlAddressTest(testing.TestCase):
         with _resolving(hosts), _serving(self._answer(routes)):
             image = Image(url="https://img.example.com/cat.png")
         self.assertEqual(image.data, base64.b64encode(b"\x89PNG").decode())
+
+    async def test_a_source_past_the_size_cap_is_refused(self):
+        url = "https://img.example.com/big.png"
+        routes = {"img.example.com": b"12345"}
+        with _resolving({"img.example.com": _PUBLIC}), _serving(self._answer(routes)):
+            with mock.patch.object(media, "_MAX_MEDIA_BYTES", 4):
+                with self.assertRaisesRegex(ValueError, "larger than"):
+                    await self._resolve(url)
+                with self.assertRaisesRegex(ValueError, "larger than"):
+                    Image(url=url)
+            with mock.patch.object(media, "_MAX_MEDIA_BYTES", 5):
+                self.assertTrue((await self._resolve(url)).startswith("data:image/png"))
+                self.assertEqual(Image(url=url).data, base64.b64encode(b"12345").decode())
