@@ -1,7 +1,5 @@
 > [!NOTE]
-> **atena-synalinks** is Atena's fork of [Synalinks](https://github.com/SynaLinks/synalinks), with modifications, published so that
-> [Open Arena](https://github.com/Atena-IT/open-arena) can be installed from PyPI. It is imported as `synalinks`:
-> do not install it in the same environment as the original `synalinks` package. It will be retired once its changes ship in an upstream release.
+> **atena-synalinks** is Atena's fork of [Synalinks](https://github.com/SynaLinks/synalinks), with modifications.
 
 <div align="center">
 <picture>
