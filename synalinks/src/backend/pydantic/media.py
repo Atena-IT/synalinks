@@ -48,13 +48,27 @@ A payload already inline (base64 `data`, or a ``data:`` URI) is left untouched
 by both paths, so the per-batch resolver is a no-op on construction-resolved
 content.
 
+## Media URLs reach public addresses only
+
+A source URL usually comes from data (a dataset row, a tool's output), not from
+the program's author, and the bytes it returns are sent to the model's
+provider. So an ``http(s)`` source is fetched only when its host resolves to
+public addresses: the connection goes to the address checked (a second lookup
+cannot move it, DNS rebinding), and every redirect is checked again. A private,
+loopback, link-local or shared address raises `PermissionError`. Set
+``SYNALINKS_ALLOW_PRIVATE_MEDIA=1`` where every source is trusted (media served
+on the local network); it is read at each fetch, from `os.environ`.
+
 Adding a modality (video, documents, ...) is a new `DataModel` here with a
 `to_content_part()` method; nothing else in the stack needs to change.
 """
 
+import asyncio
 import base64
+import ipaddress
 import mimetypes
 import os
+import socket
 from typing import Optional
 
 import httpx
@@ -102,13 +116,79 @@ def allow_media_root(root):
     _MEDIA_ROOTS.add(os.path.realpath(root))
 
 
+# Lifts the public-address rule on media URLs (see the module docstring).
+ALLOW_PRIVATE_MEDIA = "SYNALINKS_ALLOW_PRIVATE_MEDIA"
+# httpx's own limit when it follows redirects.
+_MAX_REDIRECTS = 20
+# Each hop on its own connection: a TLS session made for one host carries no other.
+_ONE_SHOT = httpx.Limits(max_keepalive_connections=0)
+
+
+def _pinned(url):
+    """The request that fetches `url`, as `(url, headers, extensions)`.
+
+    Unless `SYNALINKS_ALLOW_PRIVATE_MEDIA=1`, the host must resolve to public
+    addresses only, and the request goes to the first of them, with the
+    original `Host` and TLS name, so no later lookup decides where it lands.
+
+    Raises:
+        PermissionError: If the host does not resolve, or resolves to a
+            private, loopback, link-local or shared address.
+    """
+    url = httpx.URL(url)
+    if url.scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported media source scheme: {url.scheme!r}")
+    if os.environ.get(ALLOW_PRIVATE_MEDIA, "").strip() == "1":
+        return url, {}, {}
+    host = url.raw_host.decode("ascii")
+    port = url.port or (443 if url.scheme == "https" else 80)
+    try:
+        found = [
+            i[4][0] for i in socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+        ]
+        if not found:
+            raise OSError("no address")
+    except (OSError, UnicodeError) as e:
+        raise PermissionError(f"Media host {host!r} does not resolve") from e
+    for address in found:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+        if not (getattr(ip, "ipv4_mapped", None) or ip).is_global:
+            raise PermissionError(
+                f"Media host {host!r} points at a private, loopback or link-local "
+                f"address; set {ALLOW_PRIVATE_MEDIA}=1 to allow it"
+            )
+    headers = {"Host": url.netloc.decode("ascii")}
+    extensions = {"sni_hostname": host} if url.scheme == "https" else {}
+    return url.copy_with(host=found[0].split("%", 1)[0]), headers, extensions
+
+
+def _next_url(url, response):
+    """Where a redirect `response` to a request for `url` points, or None."""
+    if not response.has_redirect_location:
+        return None
+    return str(httpx.URL(url).join(response.headers["location"]))
+
+
+def _payload(url, response):
+    """A fetched source's ``(bytes, mime)``."""
+    response.raise_for_status()
+    mime = response.headers.get("content-type") or mimetypes.guess_type(url)[0]
+    return response.content, (mime.split(";")[0].strip() if mime else None)
+
+
 def _fetch_url(url):
-    """Fetch an ``http(s)`` source synchronously, returning ``(bytes, mime)``."""
-    with httpx.Client(follow_redirects=True) as client:
-        response = client.get(url)
-        response.raise_for_status()
-        mime = response.headers.get("content-type") or mimetypes.guess_type(url)[0]
-        return response.content, (mime.split(";")[0].strip() if mime else None)
+    """Fetch an ``http(s)`` source synchronously, returning ``(bytes, mime)``.
+
+    Redirects are followed here, not by httpx, so each hop is checked again.
+    """
+    with httpx.Client(limits=_ONE_SHOT) as client:
+        for _ in range(_MAX_REDIRECTS + 1):
+            target, headers, extensions = _pinned(url)
+            response = client.get(target, headers=headers, extensions=extensions)
+            if (location := _next_url(url, response)) is None:
+                return _payload(url, response)
+            url = location
+    raise httpx.TooManyRedirects("Too many redirects fetching a media source")
 
 
 def _read_file(path):
@@ -289,11 +369,16 @@ async def _read_source_async(source):
             )
         return _read_file(path)
     if source.startswith(("http://", "https://")):
-        async with httpx.AsyncClient(follow_redirects=True) as client:
-            response = await client.get(source)
-            response.raise_for_status()
-            mime = response.headers.get("content-type") or mimetypes.guess_type(source)[0]
-            return response.content, (mime.split(";")[0].strip() if mime else None)
+        async with httpx.AsyncClient(limits=_ONE_SHOT) as client:
+            for _ in range(_MAX_REDIRECTS + 1):
+                target, headers, extensions = await asyncio.to_thread(_pinned, source)
+                response = await client.get(
+                    target, headers=headers, extensions=extensions
+                )
+                if (location := _next_url(source, response)) is None:
+                    return _payload(source, response)
+                source = location
+        raise httpx.TooManyRedirects("Too many redirects fetching a media source")
     raise ValueError(f"Unsupported media source: {source!r}")
 
 
