@@ -55,7 +55,8 @@ the program's author, and the bytes it returns are sent to the model's
 provider. So an ``http(s)`` source is fetched only when its host resolves to
 public addresses: the connection goes to the address checked (a second lookup
 cannot move it, DNS rebinding), and every redirect is checked again. A private,
-loopback, link-local or shared address raises `PermissionError`. Set
+loopback, link-local or shared address raises `PermissionError`. A source is read
+up to 50 MiB, litellm's own cap on a media URL, and refused past it. Set
 ``SYNALINKS_ALLOW_PRIVATE_MEDIA=1`` where every source is trusted (media served
 on the local network); it is read at each fetch, from `os.environ`.
 
@@ -122,6 +123,8 @@ ALLOW_PRIVATE_MEDIA = "SYNALINKS_ALLOW_PRIVATE_MEDIA"
 _MAX_REDIRECTS = 20
 # Each hop on its own connection: a TLS session made for one host carries no other.
 _ONE_SHOT = httpx.Limits(max_keepalive_connections=0)
+# litellm's own cap on a media URL it downloads; a source is read up to it, no further.
+_MAX_MEDIA_BYTES = 50 * 1024 * 1024
 
 
 def _pinned(url):
@@ -169,11 +172,18 @@ def _next_url(url, response):
     return str(httpx.URL(url).join(response.headers["location"]))
 
 
-def _payload(url, response):
-    """A fetched source's ``(bytes, mime)``."""
+def _mime(url, response):
+    """A fetched source's mime type, once its status says it was found."""
     response.raise_for_status()
     mime = response.headers.get("content-type") or mimetypes.guess_type(url)[0]
-    return response.content, (mime.split(";")[0].strip() if mime else None)
+    return mime.split(";")[0].strip() if mime else None
+
+
+def _kept(body, chunk):
+    """Add `chunk` to `body`, refusing a source past `_MAX_MEDIA_BYTES`."""
+    body += chunk
+    if len(body) > _MAX_MEDIA_BYTES:
+        raise ValueError(f"Media source is larger than {_MAX_MEDIA_BYTES} bytes")
 
 
 def _fetch_url(url):
@@ -184,9 +194,14 @@ def _fetch_url(url):
     with httpx.Client(limits=_ONE_SHOT) as client:
         for _ in range(_MAX_REDIRECTS + 1):
             target, headers, extensions = _pinned(url)
-            response = client.get(target, headers=headers, extensions=extensions)
-            if (location := _next_url(url, response)) is None:
-                return _payload(url, response)
+            with client.stream(
+                "GET", target, headers=headers, extensions=extensions
+            ) as response:
+                if (location := _next_url(url, response)) is None:
+                    mime, body = _mime(url, response), bytearray()
+                    for chunk in response.iter_bytes():
+                        _kept(body, chunk)
+                    return bytes(body), mime
             url = location
     raise httpx.TooManyRedirects("Too many redirects fetching a media source")
 
@@ -372,11 +387,14 @@ async def _read_source_async(source):
         async with httpx.AsyncClient(limits=_ONE_SHOT) as client:
             for _ in range(_MAX_REDIRECTS + 1):
                 target, headers, extensions = await asyncio.to_thread(_pinned, source)
-                response = await client.get(
-                    target, headers=headers, extensions=extensions
-                )
-                if (location := _next_url(source, response)) is None:
-                    return _payload(source, response)
+                async with client.stream(
+                    "GET", target, headers=headers, extensions=extensions
+                ) as response:
+                    if (location := _next_url(source, response)) is None:
+                        mime, body = _mime(source, response), bytearray()
+                        async for chunk in response.aiter_bytes():
+                            _kept(body, chunk)
+                        return bytes(body), mime
                 source = location
         raise httpx.TooManyRedirects("Too many redirects fetching a media source")
     raise ValueError(f"Unsupported media source: {source!r}")

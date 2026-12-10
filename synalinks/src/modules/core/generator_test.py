@@ -68,6 +68,9 @@ class GeneratorModuleTest(testing.TestCase):
 
     def test_format_multimodal_chat_message(self):
         import base64
+        import functools
+
+        import httpx
 
         from synalinks.src.backend import Image
 
@@ -76,26 +79,11 @@ class GeneratorModuleTest(testing.TestCase):
 
         png = b"\x89PNG\r\n\x1a\n"
 
-        class _Resp:
-            content = png
-            headers = {"content-type": "image/png"}
-            has_redirect_location = False
-
-            def raise_for_status(self):
-                pass
-
-        class _Client:
-            def __init__(self, *a, **k):
-                pass
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def get(self, url, **kwargs):
-                return _Resp()
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, content=png, headers={"content-type": "image/png"}
+            )
+        )
 
         # The image is fetched and inlined at construction (see backend.media),
         # so the content list reaching the chat path is already a base64
@@ -103,7 +91,7 @@ class GeneratorModuleTest(testing.TestCase):
         # example.com resolved to its public address, without a network.
         public = [(2, 1, 6, "", ("93.184.215.14", 80))]
         with (
-            patch("httpx.Client", _Client),
+            patch("httpx.Client", functools.partial(httpx.Client, transport=transport)),
             patch("socket.getaddrinfo", lambda *a, **k: public),
         ):
             image = Image(url="http://example.com/cat.png")
