@@ -60,8 +60,8 @@ class Accuracy(Metric):
             `"weighted"`. Defaults to `None`.
             If `None`, no averaging is performed and `result()` will return
             the score for each field.
-            If `"micro"`, compute the metric globally by aggregating
-            tokens across all fields.
+            If `"micro"`, compute the metric globally: the mean of the scores of
+            every field of every row.
             If `"macro"`, compute the metric for each field,
             and return their unweighted mean.
             If `"weighted"`, compute the metric for each field,
@@ -138,7 +138,7 @@ class Accuracy(Metric):
             common_tokens = set(y_true_tokens) & set(y_pred_tokens)
             union_tokens = set(y_true_tokens) | set(y_pred_tokens)
             # The row's own Jaccard, one row counted once: pooling the tokens of every row
-            # made 7 right rows out of 10 read 7 / (7 + 2 x 3) = 0.538 (ABC-158).
+            # made 7 right rows out of 10 read 7 / (7 + 2 x 3) = 0.538.
             correct.append(len(common_tokens) / len(union_tokens))
             total.append(1.0)
             intermediate_weights.append(len(y_true_tokens))
@@ -157,9 +157,8 @@ class Accuracy(Metric):
         correct = np.convert_to_tensor(self.state.get("correct"))
         total = np.convert_to_tensor(self.state.get("total"))
 
-        # Keras/sklearn "micro": aggregate correct/total across all fields
-        # first, *then* compute the ratio. Without this collapse, "micro"
-        # would degenerate to a mean over per-field scores (i.e. macro).
+        # "micro": sum the rows' scores and the row counts of every field first,
+        # *then* divide, so a field seen in more rows weighs more than in `macro`.
         if self.average == "micro":
             correct = np.sum(correct)
             total = np.sum(total)
@@ -379,8 +378,8 @@ class CategoricalAccuracy(Accuracy):
     absent from a given sample, and lets `result()` return a `{label: score}`
     dict for `average=None`.
 
-    If `labels` is `None`, a single global set-Jaccard is computed over the
-    pooled label values; in that mode `average=None` returns one scalar
+    If `labels` is `None`, one set-Jaccard is computed per row over all its
+    label values; in that mode `average=None` returns one scalar
     (use `labels=...` for a per-label breakdown).
 
     Example:
@@ -479,6 +478,7 @@ class CategoricalAccuracy(Accuracy):
         if y_true is None:
             return
         y_true = tree.flatten(tree.map_structure(lambda x: x, y_true.get_json()))
+        failed = y_pred is None
         # A failed prediction (`y_pred is None`) scores as an empty one.
         y_pred = (
             []
@@ -508,11 +508,15 @@ class CategoricalAccuracy(Accuracy):
             y_pred_labels = [str(v) for v in y_pred]
             common_labels = set(y_true_labels) & set(y_pred_labels)
             union_labels = set(y_true_labels) | set(y_pred_labels)
-            # One row counted once (see `Accuracy`); no label on either side: a right row.
-            row = len(common_labels) / len(union_labels) if union_labels else 1.0
+            # One row counted once (see `Accuracy`). No label on either side is a right
+            # row, unless the prediction failed.
+            if union_labels:
+                row = len(common_labels) / len(union_labels)
+            else:
+                row = 0.0 if failed else 1.0
             correct.append(row)
             total.append(1.0)
-            intermediate_weights.append(len(y_true_labels))
+            intermediate_weights.append(len(y_true_labels) if union_labels else 1)
 
         accumulate(
             self.state,

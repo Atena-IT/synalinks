@@ -262,7 +262,7 @@ class CategoricalAccuracyTest(testing.TestCase):
         y_pred = MultiField(field1="a", field2="x")
         y_true = MultiField(field1="a", field2="y")
 
-        # No-labels path is a single global set-Jaccard, so average=None
+        # No-labels path is a single set-Jaccard per row, so average=None
         # returns one scalar. Per-label breakdown requires labels=...
         # (see CategoricalAccuracyWithLabelsTest.test_labels_dict_result).
         metric_none = CategoricalAccuracy(average=None)
@@ -500,7 +500,7 @@ class MetricEdgeCasesTest(testing.TestCase):
 
 
 class MeanOfRowsTest(testing.TestCase):
-    """A run's score is the mean of its rows' scores, not one pooled Jaccard (ABC-158).
+    """A run's score is the mean of its rows' scores, not one pooled Jaccard.
 
     Pooling intersections and unions over rows made 7 right rows out of 10 read
     7 / (7 + 2 x 3) = 0.538, the formula `A / (2 - A)`, instead of 0.700.
@@ -584,3 +584,39 @@ class MeanOfRowsTest(testing.TestCase):
         await metric.update_state(Labels(labels=[]), Labels(labels=[]))
         await metric.update_state(Labels(labels=["a"]), Labels(labels=["b"]))
         self.assertAlmostEqual(metric.result(), 0.5, delta=1e-6)
+
+    async def test_a_failed_prediction_is_no_right_row_when_the_gold_has_no_label(self):
+        class Labels(DataModel):
+            labels: list[str]
+
+        for average in (None, "micro", "macro", "weighted"):
+            metric = CategoricalAccuracy(average=average)
+            await metric.update_state(Labels(labels=[]), None)
+            self.assertAlmostEqual(metric.result(), 0.0, delta=1e-6)
+            metric = CategoricalAccuracy(average=average)
+            await metric.update_state(Labels(labels=[]), Labels(labels=[]))
+            self.assertAlmostEqual(metric.result(), 1.0, delta=1e-6)
+
+    async def test_every_average_over_several_fields_and_rows(self):
+        class Pair(DataModel):
+            answer: str
+            note: str
+
+        # `answer` is right on 1 row of 3 (1 token), `note` on all 3 (2 tokens).
+        expected = {
+            None: [1 / 3, 1.0],
+            "micro": 2 / 3,
+            "macro": 2 / 3,
+            "weighted": (1 / 3 * 3 + 1.0 * 6) / 9,
+        }
+        for average, want in expected.items():
+            metric = Accuracy(average=average)
+            for answer in ("x", "y", "y"):
+                await metric.update_state(
+                    Pair(answer="x", note="m n"), Pair(answer=answer, note="m n")
+                )
+            for got, exp in zip(
+                metric.result() if isinstance(want, list) else [metric.result()],
+                want if isinstance(want, list) else [want],
+            ):
+                self.assertAlmostEqual(got, exp, delta=1e-6)
