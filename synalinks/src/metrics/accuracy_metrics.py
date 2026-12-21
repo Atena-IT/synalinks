@@ -24,15 +24,17 @@ class AccuracyState(DataModel):
 
 @synalinks_export("synalinks.metrics.Accuracy")
 class Accuracy(Metric):
-    """Token Jaccard per field; use for short free-text QA, not labels or booleans.
+    """Mean token Jaccard per row; use for short free-text QA, not labels or booleans.
 
-    Formula (per field, Jaccard index over normalized tokens):
+    Formula (per field and per row, Jaccard index over normalized tokens):
 
     ```python
     accuracy = |y_true_tokens ∩ y_pred_tokens| / |y_true_tokens ∪ y_pred_tokens|
     ```
 
-    Its output range is `[0, 1]`. It operates at a word level
+    Each row scores its own Jaccard and the result is the mean of the rows' scores, so a
+    run whose answers are each right or wrong reads the share of right ones (7 of 10:
+    0.7). Its output range is `[0, 1]`. It operates at a word level
     and can be used for **QA systems**.
 
     If `y_true` and `y_pred` contain multiple fields the JSON object's
@@ -58,8 +60,8 @@ class Accuracy(Metric):
             `"weighted"`. Defaults to `None`.
             If `None`, no averaging is performed and `result()` will return
             the score for each field.
-            If `"micro"`, compute the metric globally by aggregating
-            tokens across all fields.
+            If `"micro"`, compute the metric globally: the mean of the scores of
+            every field of every row.
             If `"macro"`, compute the metric for each field,
             and return their unweighted mean.
             If `"weighted"`, compute the metric for each field,
@@ -135,8 +137,10 @@ class Accuracy(Metric):
                 y_true_tokens = y_pred_tokens = [""]
             common_tokens = set(y_true_tokens) & set(y_pred_tokens)
             union_tokens = set(y_true_tokens) | set(y_pred_tokens)
-            correct.append(len(common_tokens))
-            total.append(len(union_tokens))
+            # The row's own Jaccard, one row counted once: pooling the tokens of every row
+            # made 7 right rows out of 10 read 7 / (7 + 2 x 3) = 0.538.
+            correct.append(len(common_tokens) / len(union_tokens))
+            total.append(1.0)
             intermediate_weights.append(len(y_true_tokens))
 
         accumulate(
@@ -153,9 +157,8 @@ class Accuracy(Metric):
         correct = np.convert_to_tensor(self.state.get("correct"))
         total = np.convert_to_tensor(self.state.get("total"))
 
-        # Keras/sklearn "micro": aggregate correct/total across all fields
-        # first, *then* compute the ratio. Without this collapse, "micro"
-        # would degenerate to a mean over per-field scores (i.e. macro).
+        # "micro": sum the rows' scores and the row counts of every field first,
+        # *then* divide, so a field seen in more rows weighs more than in `macro`.
         if self.average == "micro":
             correct = np.sum(correct)
             total = np.sum(total)
@@ -351,15 +354,17 @@ class BinaryAccuracy(Accuracy):
 
 @synalinks_export("synalinks.metrics.CategoricalAccuracy")
 class CategoricalAccuracy(Accuracy):
-    """Label-set Jaccard; use for classification or retrieval, not free text.
+    """Mean label-set Jaccard per row; use for classification or retrieval, not free text.
 
-    Formula (per field, Jaccard index over label sets):
+    Formula (per row, Jaccard index over label sets):
 
     ```python
     accuracy = |y_true_labels ∩ y_pred_labels| / |y_true_labels ∪ y_pred_labels|
     ```
 
-    Its output range is `[0, 1]`. It operates at a label level
+    Each row scores its own Jaccard and the result is the mean of the rows' scores, so a
+    single-label run reads the share of right rows (7 of 10: 0.7). A row with no label on
+    either side is a right row. Its output range is `[0, 1]`. It operates at a label level
     and can be used for **classification** or **retrieval pipelines**.
 
     Unlike `Accuracy`, this metric considers each element of the list
@@ -373,8 +378,8 @@ class CategoricalAccuracy(Accuracy):
     absent from a given sample, and lets `result()` return a `{label: score}`
     dict for `average=None`.
 
-    If `labels` is `None`, a single global set-Jaccard is computed over the
-    pooled label values; in that mode `average=None` returns one scalar
+    If `labels` is `None`, one set-Jaccard is computed per row over all its
+    label values; in that mode `average=None` returns one scalar
     (use `labels=...` for a per-label breakdown).
 
     Example:
@@ -473,6 +478,7 @@ class CategoricalAccuracy(Accuracy):
         if y_true is None:
             return
         y_true = tree.flatten(tree.map_structure(lambda x: x, y_true.get_json()))
+        failed = y_pred is None
         # A failed prediction (`y_pred is None`) scores as an empty one.
         y_pred = (
             []
@@ -502,9 +508,15 @@ class CategoricalAccuracy(Accuracy):
             y_pred_labels = [str(v) for v in y_pred]
             common_labels = set(y_true_labels) & set(y_pred_labels)
             union_labels = set(y_true_labels) | set(y_pred_labels)
-            correct.append(len(common_labels))
-            total.append(len(union_labels))
-            intermediate_weights.append(len(y_true_labels))
+            # One row counted once (see `Accuracy`). No label on either side is a right
+            # row, unless the prediction failed.
+            if union_labels:
+                row = len(common_labels) / len(union_labels)
+            else:
+                row = 0.0 if failed else 1.0
+            correct.append(row)
+            total.append(1.0)
+            intermediate_weights.append(len(y_true_labels) if union_labels else 1)
 
         accumulate(
             self.state,
