@@ -497,3 +497,90 @@ class MetricEdgeCasesTest(testing.TestCase):
         y = Sources(sources=[])
         self.assertEqual(await Accuracy(average="macro")(y, y), 0.0)
         self.assertEqual(await F1Score(average="macro")(y, y), 0.0)
+
+
+class MeanOfRowsTest(testing.TestCase):
+    """A run's score is the mean of its rows' scores, not one pooled Jaccard (ABC-158).
+
+    Pooling intersections and unions over rows made 7 right rows out of 10 read
+    7 / (7 + 2 x 3) = 0.538, the formula `A / (2 - A)`, instead of 0.700.
+    """
+
+    async def _seven_of_ten(self, metric, make, right, wrong_true, wrong_pred):
+        for value in right:
+            await metric.update_state(make(value), make(value))
+        for gold, pred in zip(wrong_true, wrong_pred):
+            await metric.update_state(make(gold), make(pred))
+        return metric.result()
+
+    async def test_accuracy_of_seven_right_rows_out_of_ten(self):
+        class Answer(DataModel):
+            answer: str
+
+        score = await self._seven_of_ten(
+            Accuracy(),
+            lambda v: Answer(answer=v),
+            ["b", "c", "d", "e", "f", "g", "h"],
+            ["h", "i", "j"],
+            ["x", "y", "z"],
+        )
+        self.assertAlmostEqual(score, 0.7, delta=1e-6)
+
+    async def test_accuracy_of_multi_token_answers_is_not_pooled_by_token(self):
+        class Answer(DataModel):
+            answer: str
+
+        # Wrong rows longer than the right ones: pooled by token it read 21 / 36 = 0.583.
+        score = await self._seven_of_ten(
+            Accuracy(),
+            lambda v: Answer(answer=v),
+            [f"right {n} answer" for n in range(7)],
+            ["one two three", "four five six", "seven eight nine"],
+            ["ten eleven", "twelve thirteen", "fourteen fifteen"],
+        )
+        self.assertAlmostEqual(score, 0.7, delta=1e-6)
+
+    async def test_categorical_accuracy_of_seven_right_rows_out_of_ten(self):
+        class Labels(DataModel):
+            labels: list[str]
+
+        score = await self._seven_of_ten(
+            CategoricalAccuracy(),
+            lambda v: Labels(labels=[v]),
+            ["a", "b", "c", "d", "e", "f", "g"],
+            ["h", "i", "j"],
+            ["x", "y", "z"],
+        )
+        self.assertAlmostEqual(score, 0.7, delta=1e-6)
+
+    async def test_a_row_scores_its_own_jaccard_and_the_run_averages_them(self):
+        class Answer(DataModel):
+            answer: str
+
+        class Labels(DataModel):
+            labels: list[str]
+
+        accuracy = Accuracy()
+        await accuracy.update_state(Answer(answer="x"), Answer(answer="x"))
+        # 2 tokens shared out of 4 distinct: 0.5. Pooled it read (1 + 2) / (1 + 4) = 0.6.
+        await accuracy.update_state(Answer(answer="k l"), Answer(answer="k l m n"))
+        self.assertAlmostEqual(accuracy.result(), 0.75, delta=1e-6)
+
+        categorical = CategoricalAccuracy()
+        await categorical.update_state(
+            Labels(labels=["a", "b"]), Labels(labels=["a", "b"])
+        )
+        # 1 label shared out of 3 distinct: 1/3. Pooled it read (2 + 1) / (2 + 3) = 0.6.
+        await categorical.update_state(
+            Labels(labels=["a", "b"]), Labels(labels=["a", "c"])
+        )
+        self.assertAlmostEqual(categorical.result(), (1 + 1 / 3) / 2, delta=1e-6)
+
+    async def test_a_row_with_no_labels_on_either_side_is_a_right_row(self):
+        class Labels(DataModel):
+            labels: list[str]
+
+        metric = CategoricalAccuracy()
+        await metric.update_state(Labels(labels=[]), Labels(labels=[]))
+        await metric.update_state(Labels(labels=["a"]), Labels(labels=["b"]))
+        self.assertAlmostEqual(metric.result(), 0.5, delta=1e-6)

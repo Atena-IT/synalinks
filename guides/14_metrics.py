@@ -104,7 +104,7 @@ they tokenize both `y_true` and `y_pred` and compare the token
 sets.
 
 - **`Accuracy`**: per-field token Jaccard index:
-  `|truth ∩ pred| / |truth ∪ pred|`. Tolerant of extra or
+  `|truth ∩ pred| / |truth ∪ pred|`, averaged over rows. Tolerant of extra or
   missing words; the closest token-level analogue of "how
   much of the right answer did we get."
 - **`F1Score` / `FBetaScore`**: the harmonic mean of

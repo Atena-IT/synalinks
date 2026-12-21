@@ -24,15 +24,17 @@ class AccuracyState(DataModel):
 
 @synalinks_export("synalinks.metrics.Accuracy")
 class Accuracy(Metric):
-    """Token Jaccard per field; use for short free-text QA, not labels or booleans.
+    """Mean token Jaccard per row; use for short free-text QA, not labels or booleans.
 
-    Formula (per field, Jaccard index over normalized tokens):
+    Formula (per field and per row, Jaccard index over normalized tokens):
 
     ```python
     accuracy = |y_true_tokens ∩ y_pred_tokens| / |y_true_tokens ∪ y_pred_tokens|
     ```
 
-    Its output range is `[0, 1]`. It operates at a word level
+    Each row scores its own Jaccard and the result is the mean of the rows' scores, so a
+    run whose answers are each right or wrong reads the share of right ones (7 of 10:
+    0.7). Its output range is `[0, 1]`. It operates at a word level
     and can be used for **QA systems**.
 
     If `y_true` and `y_pred` contain multiple fields the JSON object's
@@ -135,8 +137,10 @@ class Accuracy(Metric):
                 y_true_tokens = y_pred_tokens = [""]
             common_tokens = set(y_true_tokens) & set(y_pred_tokens)
             union_tokens = set(y_true_tokens) | set(y_pred_tokens)
-            correct.append(len(common_tokens))
-            total.append(len(union_tokens))
+            # The row's own Jaccard, one row counted once: pooling the tokens of every row
+            # made 7 right rows out of 10 read 7 / (7 + 2 x 3) = 0.538 (ABC-158).
+            correct.append(len(common_tokens) / len(union_tokens))
+            total.append(1.0)
             intermediate_weights.append(len(y_true_tokens))
 
         accumulate(
@@ -351,15 +355,17 @@ class BinaryAccuracy(Accuracy):
 
 @synalinks_export("synalinks.metrics.CategoricalAccuracy")
 class CategoricalAccuracy(Accuracy):
-    """Label-set Jaccard; use for classification or retrieval, not free text.
+    """Mean label-set Jaccard per row; use for classification or retrieval, not free text.
 
-    Formula (per field, Jaccard index over label sets):
+    Formula (per row, Jaccard index over label sets):
 
     ```python
     accuracy = |y_true_labels ∩ y_pred_labels| / |y_true_labels ∪ y_pred_labels|
     ```
 
-    Its output range is `[0, 1]`. It operates at a label level
+    Each row scores its own Jaccard and the result is the mean of the rows' scores, so a
+    single-label run reads the share of right rows (7 of 10: 0.7). A row with no label on
+    either side is a right row. Its output range is `[0, 1]`. It operates at a label level
     and can be used for **classification** or **retrieval pipelines**.
 
     Unlike `Accuracy`, this metric considers each element of the list
@@ -502,8 +508,10 @@ class CategoricalAccuracy(Accuracy):
             y_pred_labels = [str(v) for v in y_pred]
             common_labels = set(y_true_labels) & set(y_pred_labels)
             union_labels = set(y_true_labels) | set(y_pred_labels)
-            correct.append(len(common_labels))
-            total.append(len(union_labels))
+            # One row counted once (see `Accuracy`); no label on either side: a right row.
+            row = len(common_labels) / len(union_labels) if union_labels else 1.0
+            correct.append(row)
+            total.append(1.0)
             intermediate_weights.append(len(y_true_labels))
 
         accumulate(
