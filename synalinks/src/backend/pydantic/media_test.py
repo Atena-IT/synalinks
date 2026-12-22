@@ -314,6 +314,17 @@ class MultimodalDatasetRoundTripTest(testing.TestCase):
         )
 
 
+class _Drip(httpx.SyncByteStream, httpx.AsyncByteStream):
+    """A body of three chunks, read by either client."""
+
+    def __iter__(self):
+        yield from (b"1", b"2", b"3")
+
+    async def __aiter__(self):
+        for chunk in (b"1", b"2", b"3"):
+            yield chunk
+
+
 class MediaUrlAddressTest(testing.TestCase):
     """A media URL from data reaches public addresses only (SSRF)."""
 
@@ -354,6 +365,9 @@ class MediaUrlAddressTest(testing.TestCase):
             "fd00::1",
             "fe80::1",
             "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",  # NAT64 of 10.0.0.1
+            "64:ff9b::a9fe:a9fe",  # NAT64 of 169.254.169.254
+            "::a00:1",  # IPv4-compatible 10.0.0.1
         ):
             with self.subTest(address=address):
                 with _resolving({"arena-mlflow": address}), _serving(self._answer({})):
@@ -451,3 +465,29 @@ class MediaUrlAddressTest(testing.TestCase):
             with mock.patch.object(media, "_MAX_MEDIA_BYTES", 5):
                 self.assertTrue((await self._resolve(url)).startswith("data:image/png"))
                 self.assertEqual(Image(url=url).data, base64.b64encode(b"12345").decode())
+
+    async def test_a_nat64_address_of_a_public_host_is_allowed(self):
+        routes = {"img.example.com": b"\x89PNG"}
+        with (
+            _resolving({"img.example.com": "64:ff9b::5db8:d70e"}),  # 93.184.215.14
+            _serving(self._answer(routes)),
+        ):
+            url = await self._resolve("https://img.example.com/cat.png")
+        self.assertTrue(url.startswith("data:image/png;base64,"))
+
+    async def test_a_source_sent_slowly_is_cut_after_the_deadline(self):
+        url = "https://img.example.com/slow.png"
+
+        def handler(request):
+            return httpx.Response(200, stream=_Drip())
+
+        clock = mock.Mock(monotonic=mock.Mock(side_effect=[0.0, 0.0, 30.0, 61.0]))
+        with _resolving({"img.example.com": _PUBLIC}), _serving(handler):
+            with mock.patch.object(media, "time", clock):
+                with self.assertRaisesRegex(TimeoutError, "took longer"):
+                    await self._resolve(url)
+        clock = mock.Mock(monotonic=mock.Mock(side_effect=[0.0, 0.0, 30.0, 61.0]))
+        with _resolving({"img.example.com": _PUBLIC}), _serving(handler):
+            with mock.patch.object(media, "time", clock):
+                with self.assertRaisesRegex(TimeoutError, "took longer"):
+                    Image(url=url)
