@@ -70,6 +70,7 @@ import ipaddress
 import mimetypes
 import os
 import socket
+import time
 from typing import Optional
 
 import httpx
@@ -125,6 +126,22 @@ _MAX_REDIRECTS = 20
 _ONE_SHOT = httpx.Limits(max_keepalive_connections=0)
 # litellm's own cap on a media URL it downloads; a source is read up to it, no further.
 _MAX_MEDIA_BYTES = 50 * 1024 * 1024
+# The whole fetch, every hop and the body together: httpx's timeouts bound one
+# read at a time, so a server sending a byte per read never ends on its own.
+_MAX_MEDIA_SECONDS = 60.0
+# Addresses that carry an IPv4 one: a NAT64 gateway (RFC 6052) forwards to it,
+# and a host may treat an IPv4-compatible one the same, so each is judged by
+# the IPv4 address it holds, not as the global IPv6 address it looks like.
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
+
+
+def _public(ip):
+    """Whether `ip` is a public address, looking through the IPv4 one it may carry."""
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    if ip.version == 6 and (ip in _NAT64 or ip in _IPV4_COMPATIBLE):
+        return ipaddress.ip_address(int(ip) & 0xFFFFFFFF).is_global
+    return ip.is_global
 
 
 def _pinned(url):
@@ -155,7 +172,7 @@ def _pinned(url):
         raise PermissionError(f"Media host {host!r} does not resolve") from e
     for address in found:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
-        if not (getattr(ip, "ipv4_mapped", None) or ip).is_global:
+        if not _public(ip):
             raise PermissionError(
                 f"Media host {host!r} points at a private, loopback or link-local "
                 f"address; set {ALLOW_PRIVATE_MEDIA}=1 to allow it"
@@ -186,13 +203,23 @@ def _kept(body, chunk):
         raise ValueError(f"Media source is larger than {_MAX_MEDIA_BYTES} bytes")
 
 
+def _in_time(deadline):
+    """Raise `TimeoutError` once the `time.monotonic()` `deadline` has passed."""
+    if time.monotonic() > deadline:
+        raise TimeoutError(
+            f"Media source took longer than {_MAX_MEDIA_SECONDS:g} seconds to fetch"
+        )
+
+
 def _fetch_url(url):
     """Fetch an ``http(s)`` source synchronously, returning ``(bytes, mime)``.
 
     Redirects are followed here, not by httpx, so each hop is checked again.
     """
+    deadline = time.monotonic() + _MAX_MEDIA_SECONDS
     with httpx.Client(limits=_ONE_SHOT) as client:
         for _ in range(_MAX_REDIRECTS + 1):
+            _in_time(deadline)
             target, headers, extensions = _pinned(url)
             with client.stream(
                 "GET", target, headers=headers, extensions=extensions
@@ -201,6 +228,7 @@ def _fetch_url(url):
                     mime, body = _mime(url, response), bytearray()
                     for chunk in response.iter_bytes():
                         _kept(body, chunk)
+                        _in_time(deadline)
                     return bytes(body), mime
             url = location
     raise httpx.TooManyRedirects("Too many redirects fetching a media source")
@@ -384,8 +412,10 @@ async def _read_source_async(source):
             )
         return _read_file(path)
     if source.startswith(("http://", "https://")):
+        deadline = time.monotonic() + _MAX_MEDIA_SECONDS
         async with httpx.AsyncClient(limits=_ONE_SHOT) as client:
             for _ in range(_MAX_REDIRECTS + 1):
+                _in_time(deadline)
                 target, headers, extensions = await asyncio.to_thread(_pinned, source)
                 async with client.stream(
                     "GET", target, headers=headers, extensions=extensions
@@ -394,6 +424,7 @@ async def _read_source_async(source):
                         mime, body = _mime(source, response), bytearray()
                         async for chunk in response.aiter_bytes():
                             _kept(body, chunk)
+                            _in_time(deadline)
                         return bytes(body), mime
                 source = location
         raise httpx.TooManyRedirects("Too many redirects fetching a media source")
