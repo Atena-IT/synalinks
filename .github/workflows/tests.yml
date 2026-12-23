@@ -95,6 +95,27 @@ jobs:
               print("microVM ready:", prepare_microvm())
           raise SystemExit(0 if backend in ("microvm", "seatbelt") else 1)
           EOF
+      # `ladybug<0.20` downloads its extensions from the v0.19.0 folder of
+      # extension.ladybugdb.com, which ladybug deleted on 2026-12-19: it serves
+      # its five newest releases only (LadybugDB/ladybug#1706). Its
+      # extension-repo:0.22.0 image still has them, in the layer read here;
+      # `INSTALL` skips the download when the files are in place.
+      - name: Cache the Ladybug extensions
+        id: ladybug-extensions
+        uses: actions/cache@v4
+        with:
+          path: ~/.lbdb/extension/0.19.0
+          key: ladybug-extensions-0.19.0-${{ runner.os }}
+      - name: Install the Ladybug extensions
+        if: steps.ladybug-extensions.outputs.cache-hit != 'true'
+        env:
+          FILES: usr/share/nginx/html/v0.19.0/${{ runner.os == 'macOS' && 'osx_arm64' || 'linux_amd64' }}
+          LAYER: sha256:f5a6a04dceff48efdf76c389873bf789a6629363ed0cc31774f1639906b01a8e
+        run: |
+          mkdir -p ~/.lbdb/extension/0.19.0
+          token=$(curl -fsS "https://ghcr.io/token?scope=repository:ladybugdb/extension-repo:pull" | jq -r .token)
+          curl -fsSL -H "Authorization: Bearer $token" "https://ghcr.io/v2/ladybugdb/extension-repo/blobs/$LAYER" |
+            tar -xz -C ~/.lbdb/extension/0.19.0 --strip-components=5 "$FILES"/{vector,fts,algo}
       - name: Run the tests
         run: uv run pytest --cov-config=pyproject.toml
       - name: Generate coverage badge
