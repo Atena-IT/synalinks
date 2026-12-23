@@ -1246,8 +1246,9 @@ class LanguageModel(Module):
         if thinks == "enabled":
             # On a budget (4.5 and older), so are a cap within it and a forced call.
             budget = thinking.get("budget_tokens") or 0
-            if kwargs.get("max_tokens") and kwargs["max_tokens"] <= budget:
-                kwargs["max_tokens"] += budget
+            for cap in ("max_tokens", "max_completion_tokens"):
+                if kwargs.get(cap) and kwargs[cap] <= budget:
+                    kwargs[cap] += budget
             choice = kwargs.get("tool_choice")
             kind = choice.get("type") if isinstance(choice, dict) else choice
             if kind not in (None, "auto", "none"):

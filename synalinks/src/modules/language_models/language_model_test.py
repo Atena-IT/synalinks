@@ -2299,6 +2299,10 @@ class BuildRequestTest(testing.TestCase):
                 cap = {} if max_tokens is None else {"max_tokens": max_tokens}
                 built = await lm.build_request(_question(), **cap)
                 self.assertEqual(built.get("max_tokens"), sent)
+                # The cap's other name, which litellm sends as `max_tokens`.
+                cap = {} if max_tokens is None else {"max_completion_tokens": max_tokens}
+                built = await lm.build_request(_question(), **cap)
+                self.assertEqual(built.get("max_completion_tokens"), sent)
 
     @patch("litellm.acompletion")
     async def test_the_fallback_of_a_thinking_claude_keeps_the_temperature(
