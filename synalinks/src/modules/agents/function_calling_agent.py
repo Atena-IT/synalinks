@@ -486,7 +486,8 @@ class FunctionCallingAgent(Module):
             the prompt (Default to False).
         reasoning_effort (string): Optional. The reasoning effort for the LM call
             between ['minimal', 'low', 'medium', 'high', 'disable', 'none', None].
-            Default to None (the provider default).
+            Default to None (the language model's own `reasoning_effort`, else
+            'low' with `use_chain_of_thought`, or the provider default without).
         use_chain_of_thought (bool): Optional. Use chain of thought for tool
             calls generator, usefull when using non-reasoning models. Default False.
         tools (list): The list of `Tool` or MCP tools available to the agent.

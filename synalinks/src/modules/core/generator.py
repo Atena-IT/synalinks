@@ -329,7 +329,8 @@ class Generator(Module):
         reasoning_effort (string): Optional. The reasoning effort for the LM call
             between [None, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
             (see `LanguageModel`; 'disable' is the same as 'none').
-            Default to None (the provider default).
+            Default to None (the language model's own `reasoning_effort`, else
+            the provider default).
         streaming (str): Optional. If true stream the LM response, enabled only if
             `schema` is `None`. Honored in every phase (inference, reward,
             optimizer) and in training: in a batched loop (predict / evaluate /
@@ -517,6 +518,9 @@ class Generator(Module):
             sampling["top_p"] = self.top_p
         if self.top_k is not None:
             sampling["top_k"] = self.top_k
+        # Sent as None, it would override the language model's own effort.
+        if self.reasoning_effort is not None:
+            sampling["reasoning_effort"] = self.reasoning_effort
         model = self.decision_model or self.language_model
         value = await model(
             msgs,
@@ -524,7 +528,6 @@ class Generator(Module):
             tools=tools,
             tool_schemas=tool_schemas,
             streaming=streaming,
-            reasoning_effort=self.reasoning_effort,
             # Only when asked (e.g. the agent's `"required"`, with its output tool).
             **({"tool_choice": tool_choice} if tool_choice is not None else {}),
             **sampling,

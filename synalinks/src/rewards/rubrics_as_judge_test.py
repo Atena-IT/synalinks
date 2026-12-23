@@ -65,6 +65,30 @@ class RubricsAsJudgeTest(testing.TestCase):
         self.assertAlmostEqual(score, (3 * 1.0 + 1 * 0.5) / 4)
 
     @patch("litellm.acompletion")
+    async def test_rubrics_as_judge_follows_the_model_reasoning_effort(
+        self, mock_completion
+    ):
+        class Answer(DataModel):
+            answer: str = Field(description="The answer")
+
+        mock_completion.return_value = {
+            "choices": [{"message": {"content": '{"critique": "ok", "correct": 5}'}}]
+        }
+        reward = RubricsAsJudge(
+            language_model=LanguageModel(
+                model="ollama_chat/qwen3:8b",
+                supports_reasoning=True,
+                reasoning_effort="high",
+            ),
+            rubrics=[{"name": "correct", "description": "Correct."}],
+        )
+        for judge in (reward, rewards.deserialize(rewards.serialize(reward))):
+            await judge(y_true=None, y_pred=Answer(answer="Paris"))
+            self.assertEqual(
+                mock_completion.call_args.kwargs.get("reasoning_effort"), "high"
+            )
+
+    @patch("litellm.acompletion")
     async def test_rubrics_as_judge_empty_prediction(self, mock_completion):
         language_model = LanguageModel(model="ollama/mistral")
         reward = RubricsAsJudge(
