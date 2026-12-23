@@ -4,6 +4,7 @@ import contextvars
 import copy
 import logging
 import os
+import sys
 import time
 import warnings
 from typing import NamedTuple
@@ -1613,6 +1614,7 @@ class LanguageModel(Module):
     ):
         """Perform the LM call with tenacity retry logic."""
         logger = logging.getLogger(__name__)
+        handled = sys.exc_info()[1]  # As a fallback: the first model's error.
 
         @retry(
             stop=stop_after_attempt(self.retry),
@@ -1621,7 +1623,9 @@ class LanguageModel(Module):
             wait=rate_limit_aware_wait(max_wait=self.retry_max_wait),
             # Not an empty reply a retry cannot change, nor a refused key.
             retry=retry_if_exception(
-                lambda e: not isinstance(e, DeterministicStopError) and not refused(e)
+                lambda e: (
+                    not isinstance(e, DeterministicStopError) and not refused(e, handled)
+                )
             ),
             before_sleep=before_sleep_log(logger, logging.WARNING),
             reraise=True,

@@ -36,14 +36,18 @@ def _no_credentials(exc):
     return type(exc) is ValueError and "Missing Gemini API key" in str(exc)
 
 
-def refused(exc):
+def refused(exc, handled=None):
     """Whether no retry can change `exc`: a key refused, or none found to send.
 
     litellm's exceptions carry the provider's HTTP ``status_code``; a missing
     key is raised before any request, as the cause of litellm's exception.
+
+    `handled` is the exception the caller was already handling when it made the
+    call (for a fallback, the first model's): Python chains it to every exception
+    of the call, but it says nothing about it.
     """
     seen = set()
-    while exc is not None and id(exc) not in seen:
+    while exc is not None and exc is not handled and id(exc) not in seen:
         seen.add(id(exc))
         if getattr(exc, "status_code", None) in REFUSED_STATUSES or _no_credentials(exc):
             return True

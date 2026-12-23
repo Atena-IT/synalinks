@@ -81,6 +81,30 @@ class EmbeddingModelTest(testing.TestCase):
         self.assertEqual(result.get_json(), {"embeddings": [expected_value]})
         self.assertEqual(mock_embedding.call_count, 3)
 
+    @patch("litellm.aembedding")
+    async def test_fallback_still_retries_after_a_refused_key(self, mock_embedding):
+        class StatusError(Exception):
+            def __init__(self, status_code):
+                super().__init__(f"provider said {status_code}")
+                self.status_code = status_code
+
+        mock_embedding.side_effect = [
+            StatusError(401),
+            StatusError(503),
+            {"data": [{"embedding": [0.5, 0.6]}]},
+        ]
+        embedding_model = EmbeddingModel(
+            model="openai/primary",
+            retry_max_wait=0,
+            fallback=EmbeddingModel(model="openai/second", retry=3, retry_max_wait=0),
+        )
+        result = await embedding_model(EmbeddingRequest(texts=["Paris"]))
+        self.assertEqual(
+            [c.kwargs["model"] for c in mock_embedding.call_args_list],
+            ["openai/primary", "openai/second", "openai/second"],
+        )
+        self.assertEqual(result.get_json(), {"embeddings": [[0.5, 0.6]]})
+
 
 def _em_response(prompt_tokens, n_vectors, cost=None):
     resp = EmbeddingResponse(
