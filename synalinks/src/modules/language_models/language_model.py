@@ -697,11 +697,11 @@ class LanguageModel(Module):
     A provider-specific setting passed explicitly (e.g. `thinking={...}` or
     `extra_body`) is sent as is and wins over `reasoning_effort`.
 
-    Claude refuses some settings while it reasons: `temperature` and `top_k`
-    are then ignored (not sent). Claude 4.5 and older reason on a budget of
-    tokens that counts in `max_tokens`: a `max_tokens` that is not above the
-    budget is raised by it, and a `tool_choice` that forces a call is sent as
-    `"auto"`.
+    Claude refuses some settings while it reasons: `temperature`, `top_k` and
+    a `top_p` below 0.95 are then ignored (not sent). Claude 4.5 and older
+    reason on a budget of tokens that counts in `max_tokens`: a `max_tokens`
+    that is not above the budget is raised by it, and a `tool_choice` that
+    forces a call is sent as `"auto"`.
 
     ```python
     import synalinks
@@ -1243,6 +1243,8 @@ class LanguageModel(Module):
             # A Claude that thinks refuses these.
             kwargs.pop("temperature", None)
             kwargs.pop("top_k", None)
+            if kwargs.get("top_p") is not None and kwargs["top_p"] < 0.95:
+                kwargs.pop("top_p")
         if thinks == "enabled":
             # On a budget (4.5 and older), so are a cap within it and a forced call.
             budget = thinking.get("budget_tokens") or 0

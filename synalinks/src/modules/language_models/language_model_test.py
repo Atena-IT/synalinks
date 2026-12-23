@@ -2281,6 +2281,25 @@ class BuildRequestTest(testing.TestCase):
                 if defaults.get("reasoning_effort") == "high":
                     self.assertEqual(built["reasoning_effort"], "high")
 
+    async def test_a_thinking_claude_gets_no_top_p_below_its_minimum(self):
+        haiku, opus = "anthropic/claude-haiku-4-5", "anthropic/claude-opus-4-6"
+        high = {"reasoning_effort": "high"}
+        for model, defaults, top_p, sent in (
+            (haiku, high, 0.9, None),
+            (haiku, high, 0.0, None),
+            (opus, high, 0.9, None),
+            # Accepted, or no thinking: sent as given.
+            (haiku, high, 0.95, 0.95),
+            (opus, high, 1, 1),
+            (haiku, high, None, None),
+            (haiku, {}, 0.9, 0.9),
+            (opus, {"reasoning_effort": "none"}, 0.9, 0.9),
+        ):
+            with self.subTest(model=model, defaults=defaults, top_p=top_p):
+                lm = LanguageModel(model=model, supports_reasoning=True, **defaults)
+                built = await lm.build_request(_question(), top_p=top_p)
+                self.assertEqual(built.get("top_p"), sent)
+
     async def test_the_thinking_budget_of_claude_is_added_to_a_smaller_max_tokens(self):
         sonnet, high = "anthropic/claude-sonnet-4-5", {"reasoning_effort": "high"}
         budget = {"thinking": {"type": "enabled", "budget_tokens": 2000}}
