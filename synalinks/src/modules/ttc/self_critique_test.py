@@ -299,6 +299,48 @@ class SelfCritiqueModuleTest(testing.TestCase):
             self.assertEqual(list(schema["properties"]), ["thinking", "reward"])
             self.assertEqual(result.get("critique"), "written")
 
+    @patch("litellm.acompletion")
+    async def test_self_critique_leaves_the_fallback_its_own_reasoning_effort(
+        self, mock_completion
+    ):
+        class Answer(DataModel):
+            answer: str = Field(description="The answer")
+
+        async def main_model_is_down(model, **kwargs):
+            if "main" in model:
+                raise RuntimeError("down")
+            return {
+                "choices": [{"message": {"content": '{"thinking": "ok", "reward": 0.9}'}}]
+            }
+
+        mock_completion.side_effect = main_model_is_down
+        for fallback_effort, effort, sent in (
+            ("medium", None, "medium"),
+            (None, None, None),
+            ("medium", "high", "high"),
+        ):
+            critique = SelfCritique(
+                language_model=LanguageModel(
+                    model="ollama_chat/main",
+                    supports_reasoning=True,
+                    reasoning_effort="max",
+                    retry=1,
+                    fallback=LanguageModel(
+                        model="ollama_chat/spare",
+                        supports_reasoning=True,
+                        reasoning_effort=fallback_effort,
+                    ),
+                ),
+                reasoning_effort=effort,
+            )
+            for module in (critique, SelfCritique.from_config(critique.get_config())):
+                with self.subTest(fallback=fallback_effort, module=effort):
+                    result = await module(Answer(answer="Paris"))
+                    kwargs = mock_completion.call_args.kwargs
+                    self.assertIn("spare", kwargs["model"])
+                    self.assertEqual(kwargs.get("reasoning_effort"), sent)
+                    self.assertAlmostEqual(result.get("reward"), 0.9)
+
 
 @patch.dict(os.environ, {"TYPESAFE_API_KEY": "test-key"})
 class SelfCritiqueWithDecisionModelTest(testing.TestCase):
