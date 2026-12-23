@@ -53,7 +53,8 @@ dependencies = [
   # needs to mount the virtual filesystem it pivots into. Missing libfuse is
   # detected by `_confinement_available` (synalinks/src/sandboxes/_confinement.py)
   # and fails closed under `require_confinement`.
-  "mirage-ai[fuse]>=0.0.8",
+  # <0.1: 0.1.0 dropped the `runtimes` argument of `Workspace`.
+  "mirage-ai[fuse]>=0.0.8,<0.1",
   "optree",
   "orjson",
   "pillow",
