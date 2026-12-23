@@ -406,6 +406,7 @@ class SelfCritique(Module):
             use_outputs_schema=self.use_outputs_schema,
             name="generator_" + self.name,
         )
+        self.generator._follow_model_effort = self.reasoning_effort is None
 
     async def call(self, inputs, training=False):
         outputs = await self.generator(inputs, training=training)

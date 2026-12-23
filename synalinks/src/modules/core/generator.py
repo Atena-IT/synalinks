@@ -441,6 +441,8 @@ class Generator(Module):
                 f"The reasoning effort parameter should be one of: {efforts}"
             )
         self.reasoning_effort = reasoning_effort
+        # Set by the modules that follow the language model's own effort.
+        self._follow_model_effort = False
         self.use_inputs_schema = use_inputs_schema
         self.use_outputs_schema = use_outputs_schema
         if schema and streaming:
@@ -524,7 +526,12 @@ class Generator(Module):
             tools=tools,
             tool_schemas=tool_schemas,
             streaming=streaming,
-            reasoning_effort=self.reasoning_effort,
+            # Not sent, so that the model, or its fallback, applies its own.
+            **(
+                {}
+                if self._follow_model_effort
+                else {"reasoning_effort": self.reasoning_effort}
+            ),
             # Only when asked (e.g. the agent's `"required"`, with its output tool).
             **({"tool_choice": tool_choice} if tool_choice is not None else {}),
             **sampling,

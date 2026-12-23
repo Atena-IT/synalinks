@@ -19,12 +19,11 @@ class Thinking(DataModel):
 
 
 def resolve_reasoning_effort(reasoning_effort, language_model):
-    """Return the effort given, else the language model's own, else `"low"`."""
+    """Return the effort given, else `None` if the model has its own, else `"low"`."""
     if reasoning_effort is not None:
         return reasoning_effort
-    # Read here because the effort sent with each call overrides the model's own.
     defaults = getattr(language_model, "default_kwargs", {})
-    return defaults.get("reasoning_effort") or "low"
+    return None if defaults.get("reasoning_effort") else "low"
 
 
 @synalinks_export(
@@ -216,6 +215,7 @@ class ChainOfThought(Module):
             tool_schemas=self.tool_schemas,
             name="generator_" + self.name,
         )
+        self.generator._follow_model_effort = self.reasoning_effort is None
 
     async def call(
         self, inputs, tools=None, tool_schemas=None, tool_choice=None, training=False
