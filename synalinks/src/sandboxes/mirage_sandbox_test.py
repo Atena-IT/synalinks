@@ -2833,6 +2833,27 @@ class MountLeakTest(_SandboxTestCase):
             self.assertFalse(os.path.exists(mountpoint))
             self.assertFalse(os.path.exists(hostdir))
 
+    def test_dropped_sandbox_stops_its_background_jobs(self):
+        # The loop that runs them may live on long after, as a server's does.
+        async def jobs_before_and_after(command):
+            sandbox = MirageSandbox(timeout=_TIMEOUT, confine=False)
+            await sandbox.run_bash(command)
+            before = len(asyncio.all_tasks()) - 1
+            sandbox.cycle = sandbox
+            del sandbox
+            await asyncio.to_thread(gc.collect)
+            for _ in range(100):
+                if len(asyncio.all_tasks()) == 1:
+                    break
+                await asyncio.sleep(0.1)
+            return before, len(asyncio.all_tasks()) - 1
+
+        for command in ("sleep 60 &", "sleep 60 & disown"):
+            with self.subTest(command=command):
+                before, after = asyncio.run(jobs_before_and_after(command))
+                self.assertGreater(before, 0)
+                self.assertEqual(after, 0)
+
     def test_exit_releases_live_and_just_dropped_sandboxes(self):
         left = self._left_behind(
             "import gc\n"

@@ -95,6 +95,7 @@ try:
     from mirage.bridge.sync import run_async_from_sync
     from mirage.policy import Deny
     from mirage.policy import Policy
+    from mirage.shell.job_table import cancel_job
     from mirage.types import PathSpec
 
     class CutNetworkPolicy(Policy):
@@ -122,6 +123,7 @@ except (ImportError, OSError):  # pragma: no cover - mirage genuinely unusable
     RAMVFS = None
     Workspace = None
     run_async_from_sync = None
+    cancel_job = None
     PathSpec = None
     CutNetworkPolicy = None
 
@@ -291,12 +293,21 @@ def sync_close_workspace(ws, drain: bool = True) -> None:
 
 
 def release_workspace(state: dict) -> None:
-    """Release a dropped sandbox's mount + hostdir, on the calling thread.
+    """Release a dropped sandbox's jobs, mount + hostdir, on the calling thread.
 
     Without Mirage's ``close``: it is handed to the loop that used the
-    workspace, and waits for good if that loop ends before running it.
+    workspace, and waits for good if that loop ends before running it. So the
+    background jobs, which run for as long as that loop does, are only asked
+    to stop.
     """
-    sync_close_workspace(state.get("ws"), drain=False)
+    ws = state.get("ws")
+    try:
+        table = ws.job_table
+        for job in [*table.all_running_jobs(), *getattr(table, "_disowned", ())]:
+            cancel_job(job)
+    except Exception:  # noqa: BLE001 - teardown must not raise
+        pass
+    sync_close_workspace(ws, drain=False)
     rmtree(state.get("hostdir"))
 
 
