@@ -734,6 +734,38 @@ class GeneratorModuleTest(testing.TestCase):
         self.assertEqual(kwargs.get("top_k"), 20)
 
     @patch("litellm.acompletion")
+    async def test_unset_reasoning_effort_follows_the_model(self, mock_completion):
+        class Query(DataModel):
+            query: str
+
+        class Answer(DataModel):
+            answer: str
+
+        mock_completion.return_value = {
+            "choices": [{"message": {"content": '{"answer": "x"}'}}]
+        }
+        for model_effort, effort, sent in (
+            ("high", None, "high"),
+            ("high", "medium", "medium"),
+            (None, "medium", "medium"),
+            (None, None, None),
+        ):
+            defaults = {"reasoning_effort": model_effort} if model_effort else {}
+            generator = Generator(
+                data_model=Answer,
+                language_model=LanguageModel(
+                    model="ollama_chat/qwen3:8b", supports_reasoning=True, **defaults
+                ),
+                reasoning_effort=effort,
+            )
+            for module in (generator, Generator.from_config(generator.get_config())):
+                with self.subTest(model=model_effort, module=effort):
+                    await module(Query(query="q"))
+                    kwargs = mock_completion.call_args.kwargs
+                    self.assertEqual(kwargs.get("reasoning_effort"), sent)
+                    self.assertEqual("reasoning_effort" in kwargs, sent is not None)
+
+    @patch("litellm.acompletion")
     async def test_streaming_interactive_vs_batched_loop(self, mock_completion):
         class Query(DataModel):
             query: str

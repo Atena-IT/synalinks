@@ -444,8 +444,9 @@ class FunctionCallingAgent(Module):
     call samples anew, and a model that still wants a tool then writes the
     call as text. With a `schema`, the answer is a call to a `final_answer`
     tool whose parameters are the schema (LangChain's `ToolStrategy`), with
-    `tool_choice="required"`; arguments that do not fit the schema go back to
-    the model as that call's error and the loop goes on.
+    `tool_choice="required"` (`"auto"` for a Claude that refuses it, see
+    `LanguageModel`); arguments that do not fit the schema go back to the
+    model as that call's error and the loop goes on.
 
     Args:
         schema (dict): The target JSON schema.
@@ -486,7 +487,8 @@ class FunctionCallingAgent(Module):
             the prompt (Default to False).
         reasoning_effort (string): Optional. The reasoning effort for the LM call
             between ['minimal', 'low', 'medium', 'high', 'disable', 'none', None].
-            Default to None (the provider default).
+            Default to None (the language model's own `reasoning_effort`, else
+            'low' with `use_chain_of_thought`, or the provider default without).
         use_chain_of_thought (bool): Optional. Use chain of thought for tool
             calls generator, usefull when using non-reasoning models. Default False.
         tools (list): The list of `Tool` or MCP tools available to the agent.

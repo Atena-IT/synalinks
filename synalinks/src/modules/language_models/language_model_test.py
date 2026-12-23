@@ -2219,6 +2219,130 @@ class BuildRequestTest(testing.TestCase):
         )
         self.assertNotIn("reasoning_effort", built)
 
+    async def test_claude_on_a_thinking_budget_is_not_forced_to_call_a_tool(self):
+        named = {"type": "function", "function": {"name": "search"}}
+        sonnet, budget = "anthropic/claude-sonnet-4-5", {"budget_tokens": 2000}
+        for model, defaults, tool_choice, sent in (
+            (sonnet, {"reasoning_effort": "high"}, "required", "auto"),
+            (sonnet, {"reasoning_effort": "high"}, named, "auto"),
+            (sonnet, {"thinking": {"type": "enabled", **budget}}, "required", "auto"),
+            (
+                "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                {"reasoning_effort": "high"},
+                "required",
+                "auto",
+            ),
+            # Nothing to relax: no forced call, no thinking, or an adaptive one.
+            (sonnet, {"reasoning_effort": "high"}, "none", "none"),
+            (sonnet, {"reasoning_effort": "high"}, {"type": "none"}, {"type": "none"}),
+            (sonnet, {}, "required", "required"),
+            (sonnet, {"reasoning_effort": "none"}, "required", "required"),
+            (
+                sonnet,
+                {"reasoning_effort": "high", "thinking": {"type": "disabled"}},
+                "required",
+                "required",
+            ),
+            (
+                "anthropic/claude-opus-4-6",
+                {"reasoning_effort": "high"},
+                "required",
+                "required",
+            ),
+        ):
+            with self.subTest(model=model, defaults=defaults, tool_choice=tool_choice):
+                lm = LanguageModel(model=model, supports_reasoning=True, **defaults)
+                built = await lm.build_request(
+                    _question(),
+                    tool_schemas=[{"type": "function", "function": {"name": "search"}}],
+                    tool_choice=tool_choice,
+                )
+                self.assertEqual(built["tool_choice"], sent)
+
+    async def test_a_thinking_claude_gets_no_temperature_nor_top_k(self):
+        sonnet, high = "anthropic/claude-sonnet-4-5", {"reasoning_effort": "high"}
+        sampling = {"temperature": 0.2, "top_k": 5}
+        for model, defaults, per_call, sent in (
+            (sonnet, high, sampling, {}),
+            (sonnet, {**high, **sampling}, {}, {}),
+            (sonnet, {"thinking": {"type": "enabled", "budget_tokens": 9}}, sampling, {}),
+            ("anthropic/claude-opus-4-6", high, sampling, {}),
+            # No thinking: sent as given.
+            (sonnet, {}, sampling, sampling),
+            (sonnet, {"reasoning_effort": "none"}, sampling, sampling),
+            ("anthropic/claude-opus-4-6", {}, sampling, sampling),
+        ):
+            with self.subTest(model=model, defaults=defaults):
+                lm = LanguageModel(model=model, supports_reasoning=True, **defaults)
+                built = await lm.build_request(_question(), max_tokens=9000, **per_call)
+                got = {k: built[k] for k in ("temperature", "top_k") if k in built}
+                self.assertEqual(got, sent)
+                self.assertEqual(built["max_tokens"], 9000)
+                if defaults.get("reasoning_effort") == "high":
+                    self.assertEqual(built["reasoning_effort"], "high")
+
+    async def test_a_thinking_claude_gets_no_top_p_below_its_minimum(self):
+        haiku, opus = "anthropic/claude-haiku-4-5", "anthropic/claude-opus-4-6"
+        high = {"reasoning_effort": "high"}
+        for model, defaults, top_p, sent in (
+            (haiku, high, 0.9, None),
+            (haiku, high, 0.0, None),
+            (opus, high, 0.9, None),
+            # Accepted, or no thinking: sent as given.
+            (haiku, high, 0.95, 0.95),
+            (opus, high, 1, 1),
+            (haiku, high, None, None),
+            (haiku, {}, 0.9, 0.9),
+            (opus, {"reasoning_effort": "none"}, 0.9, 0.9),
+        ):
+            with self.subTest(model=model, defaults=defaults, top_p=top_p):
+                lm = LanguageModel(model=model, supports_reasoning=True, **defaults)
+                built = await lm.build_request(_question(), top_p=top_p)
+                self.assertEqual(built.get("top_p"), sent)
+
+    async def test_the_thinking_budget_of_claude_is_added_to_a_smaller_max_tokens(self):
+        sonnet, high = "anthropic/claude-sonnet-4-5", {"reasoning_effort": "high"}
+        budget = {"thinking": {"type": "enabled", "budget_tokens": 2000}}
+        for model, defaults, max_tokens, sent in (
+            (sonnet, budget, 500, 2500),
+            (sonnet, budget, 2000, 4000),
+            (sonnet, high, 500, 500 + 4096),
+            # Room enough, no budget, or no cap: as given.
+            (sonnet, budget, 2001, 2001),
+            (sonnet, {}, 500, 500),
+            ("anthropic/claude-opus-4-6", high, 500, 500),
+            (sonnet, budget, None, None),
+        ):
+            with self.subTest(model=model, defaults=defaults, max_tokens=max_tokens):
+                lm = LanguageModel(model=model, supports_reasoning=True, **defaults)
+                cap = {} if max_tokens is None else {"max_tokens": max_tokens}
+                built = await lm.build_request(_question(), **cap)
+                self.assertEqual(built.get("max_tokens"), sent)
+                # The cap's other name, which litellm sends as `max_tokens`.
+                cap = {} if max_tokens is None else {"max_completion_tokens": max_tokens}
+                built = await lm.build_request(_question(), **cap)
+                self.assertEqual(built.get("max_completion_tokens"), sent)
+
+    @patch("litellm.acompletion")
+    async def test_the_fallback_of_a_thinking_claude_keeps_the_temperature(
+        self, mock_completion
+    ):
+        mock_completion.side_effect = [
+            RuntimeError("down"),
+            {"choices": [{"message": {"content": "ok"}}]},
+        ]
+        lm = LanguageModel(
+            model="anthropic/claude-sonnet-4-5",
+            supports_reasoning=True,
+            reasoning_effort="high",
+            retry=1,
+            fallback=LanguageModel(model="openai/gpt-4o-mini"),
+        )
+        await lm(_question(), temperature=0.2)
+        claude, fallback = (call.kwargs for call in mock_completion.call_args_list)
+        self.assertNotIn("temperature", claude)
+        self.assertEqual(fallback["temperature"], 0.2)
+
     @patch("litellm.acompletion")
     async def test_build_request_keeps_another_providers_own_shape(self, mock_completion):
         mock_completion.return_value = {

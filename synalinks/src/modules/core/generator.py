@@ -318,10 +318,13 @@ class Generator(Module):
         temperature (float): Optional. The sampling temperature for the LM call.
             Default to None: when None it is NOT sent, so the model's own
             generation defaults apply (e.g. a vLLM-served model uses its
-            `generation_config.json`). Set a float to override.
+            `generation_config.json`). Set a float to override. Ignored, like
+            `top_k` and a `top_p` below 0.95, by a Claude that reasons (see
+            `LanguageModel`).
         max_tokens (int): Optional. Cap on the number of tokens generated. Default
             to None (not sent → the provider/model default). Set it to bound
-            runaway / looping generations.
+            runaway / looping generations. Raised for a Claude whose thinking
+            budget would not fit in it (see `LanguageModel`).
         top_p (float): Optional. Nucleus-sampling top-p. Default None (not sent →
             model default).
         top_k (int): Optional. Top-k sampling. Default None (not sent → model
@@ -329,7 +332,8 @@ class Generator(Module):
         reasoning_effort (string): Optional. The reasoning effort for the LM call
             between [None, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
             (see `LanguageModel`; 'disable' is the same as 'none').
-            Default to None (the provider default).
+            Default to None (the language model's own `reasoning_effort`, else
+            the provider default).
         streaming (str): Optional. If true stream the LM response, enabled only if
             `schema` is `None`. Honored in every phase (inference, reward,
             optimizer) and in training: in a batched loop (predict / evaluate /
@@ -441,8 +445,6 @@ class Generator(Module):
                 f"The reasoning effort parameter should be one of: {efforts}"
             )
         self.reasoning_effort = reasoning_effort
-        # Set by the modules that follow the language model's own effort.
-        self._follow_model_effort = False
         self.use_inputs_schema = use_inputs_schema
         self.use_outputs_schema = use_outputs_schema
         if schema and streaming:
@@ -519,6 +521,9 @@ class Generator(Module):
             sampling["top_p"] = self.top_p
         if self.top_k is not None:
             sampling["top_k"] = self.top_k
+        # Sent as None, it would override the language model's own effort.
+        if self.reasoning_effort is not None:
+            sampling["reasoning_effort"] = self.reasoning_effort
         model = self.decision_model or self.language_model
         value = await model(
             msgs,
@@ -526,12 +531,6 @@ class Generator(Module):
             tools=tools,
             tool_schemas=tool_schemas,
             streaming=streaming,
-            # Not sent, so that the model, or its fallback, applies its own.
-            **(
-                {}
-                if self._follow_model_effort
-                else {"reasoning_effort": self.reasoning_effort}
-            ),
             # Only when asked (e.g. the agent's `"required"`, with its output tool).
             **({"tool_choice": tool_choice} if tool_choice is not None else {}),
             **sampling,

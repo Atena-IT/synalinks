@@ -697,6 +697,12 @@ class LanguageModel(Module):
     A provider-specific setting passed explicitly (e.g. `thinking={...}` or
     `extra_body`) is sent as is and wins over `reasoning_effort`.
 
+    Claude refuses some settings while it reasons: `temperature`, `top_k` and
+    a `top_p` below 0.95 are then ignored (not sent). Claude 4.5 and older
+    reason on a budget of tokens that counts in `max_tokens`: a `max_tokens`
+    that is not above the budget is raised by it, and a `tool_choice` that
+    forces a call is sent as `"auto"`.
+
     ```python
     import synalinks
 
@@ -1130,6 +1136,7 @@ class LanguageModel(Module):
             schema.get("properties") or {}
         )
         enable_thinking = None
+        thinking = kwargs.get("thinking")
         prefix = self.model.split("/", 1)[0]
         row = (
             litellm.model_cost.get(self.model)
@@ -1202,13 +1209,15 @@ class LanguageModel(Module):
                     try:
                         # Quiet: litellm logs "Dropping" for a level sent anyway below.
                         litellm_logger.disabled = True
-                        as_given = litellm.utils.get_optional_params(
+                        mapped = litellm.utils.get_optional_params(
                             model=name,
                             custom_llm_provider=provider,
                             reasoning_effort=reasoning_effort,
-                        ) != litellm.utils.get_optional_params(
+                        )
+                        as_given = mapped != litellm.utils.get_optional_params(
                             model=name, custom_llm_provider=provider
                         )
+                        thinking = thinking or mapped.get("thinking")
                     except Exception:
                         # litellm refuses the level itself (e.g. Gemini's "xhigh").
                         as_given = False
@@ -1229,6 +1238,23 @@ class LanguageModel(Module):
                     required = schema.get("required")
                     if isinstance(required, list) and "thinking" in required:
                         required.remove("thinking")
+        thinks = (thinking or {}).get("type") if "claude" in self.model else None
+        if thinks in ("enabled", "adaptive"):
+            # A Claude that thinks refuses these.
+            kwargs.pop("temperature", None)
+            kwargs.pop("top_k", None)
+            if kwargs.get("top_p") is not None and kwargs["top_p"] < 0.95:
+                kwargs.pop("top_p")
+        if thinks == "enabled":
+            # On a budget (4.5 and older), so are a cap within it and a forced call.
+            budget = thinking.get("budget_tokens") or 0
+            for cap in ("max_tokens", "max_completion_tokens"):
+                if kwargs.get(cap) and kwargs[cap] <= budget:
+                    kwargs[cap] += budget
+            choice = kwargs.get("tool_choice")
+            kind = choice.get("type") if isinstance(choice, dict) else choice
+            if kind not in (None, "auto", "none"):
+                kwargs["tool_choice"] = "auto"
         if enable_thinking is not None and self.model.startswith("hosted_vllm"):
             # Chat templates without the variable ignore it.
             extra_body = dict(kwargs.get("extra_body") or {})

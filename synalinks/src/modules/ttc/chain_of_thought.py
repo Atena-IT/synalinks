@@ -215,7 +215,6 @@ class ChainOfThought(Module):
             tool_schemas=self.tool_schemas,
             name="generator_" + self.name,
         )
-        self.generator._follow_model_effort = self.reasoning_effort is None
 
     async def call(
         self, inputs, tools=None, tool_schemas=None, tool_choice=None, training=False
