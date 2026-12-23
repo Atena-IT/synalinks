@@ -101,7 +101,9 @@ class ResourceLoadTest(testing.TestCase):
             # still shows.
             gc.collect()
         self.assertEqual(set(Sandbox.live_sandboxes) - live, set())
-        self.assertLessEqual(threading.active_count(), threads)
+        # `asyncio.to_thread`'s pool starts a worker only when none is idle, so a
+        # late run may still add one; a leak adds at least one per run.
+        self.assertLess(threading.active_count() - threads, RUNS)
         self.assertLessEqual(len(os.listdir("/proc/self/fd")), fds)
         grown = _rss_mb() - rss
         self.assertLess(
