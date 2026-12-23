@@ -46,6 +46,38 @@ class ChainOfThoughtModuleTest(testing.TestCase):
 
         self.assertEqual(cot.reasoning_effort, "none")
 
+    @patch("litellm.acompletion")
+    async def test_unset_reasoning_effort_follows_the_model(self, mock_completion):
+        class Answer(DataModel):
+            answer: str = Field(description="The answer")
+
+        mock_completion.return_value = {
+            "choices": [{"message": {"content": '{"thinking": "ok", "answer": "Paris"}'}}]
+        }
+        for model_effort, effort, expected in (
+            ("high", None, "high"),
+            ("disable", None, None),
+            ("high", "medium", "medium"),
+            (None, None, "low"),
+        ):
+            cot = ChainOfThought(
+                data_model=Answer,
+                language_model=LanguageModel(
+                    model="ollama_chat/qwen3:8b",
+                    supports_reasoning=True,
+                    reasoning_effort=model_effort,
+                ),
+                reasoning_effort=effort,
+            )
+            for module in (cot, ChainOfThought.from_config(cot.get_config())):
+                with self.subTest(model=model_effort, module=effort):
+                    await module(Answer(answer="Paris"))
+                    sent = mock_completion.call_args.kwargs
+                    self.assertEqual(sent.get("reasoning_effort"), expected)
+                    self.assertEqual(
+                        sent.get("think"), False if expected is None else None
+                    )
+
     async def test_cot_schema_always_has_thinking(self):
         """ChainOfThought's output schema always carries `thinking` so
         callers get a consistent shape regardless of reasoning_effort."""
