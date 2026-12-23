@@ -193,6 +193,25 @@ class LMAsJudgeTest(testing.TestCase):
         self.assertIsInstance(rewards.get("lm_as_judge"), LMAsJudge)
 
     @patch("litellm.acompletion")
+    async def test_lm_as_judge_follows_the_model_reasoning_effort(self, mock_completion):
+        class Answer(DataModel):
+            answer: str = Field(description="The answer")
+
+        mock_completion.return_value = {
+            "choices": [{"message": {"content": '{"thinking": "ok", "reward": 1.0}'}}]
+        }
+        reward = LMAsJudge(
+            language_model=LanguageModel(
+                model="ollama_chat/qwen3:8b",
+                supports_reasoning=True,
+                reasoning_effort="high",
+            )
+        )
+        for judge in (reward, rewards.deserialize(rewards.serialize(reward))):
+            await judge(y_true=None, y_pred=Answer(answer="Paris"))
+            self.assertEqual(mock_completion.call_args.kwargs["reasoning_effort"], "high")
+
+    @patch("litellm.acompletion")
     async def test_lm_as_judge_labels_input_output_and_gold(self, mock_completion):
         # A chat program's judge sees the conversation (`input_`), the reply
         # (`output_`) and the reference (`gold_`), in one user turn.

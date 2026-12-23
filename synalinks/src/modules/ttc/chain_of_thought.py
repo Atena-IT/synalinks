@@ -18,6 +18,15 @@ class Thinking(DataModel):
     )
 
 
+def resolve_reasoning_effort(reasoning_effort, language_model):
+    """Return the effort given, else the language model's own, else `"low"`."""
+    if reasoning_effort is not None:
+        return reasoning_effort
+    # Read here because the effort sent with each call overrides the model's own.
+    defaults = getattr(language_model, "default_kwargs", {})
+    return defaults.get("reasoning_effort") or "low"
+
+
 @synalinks_export(
     [
         "synalinks.modules.ChainOfThought",
@@ -30,8 +39,9 @@ class ChainOfThought(Module):
     This component concatenate a thinking field to your data model/schema and generate
     a prediction allowing the LM to think step by step before answering.
 
-    By default the reasoning_effort is set to 'low' which uses the model's internal
-    reasoning capabilities (extended thinking) to populate the thinking field.
+    By default the reasoning_effort is the one set on the language model, else 'low',
+    which uses the model's internal reasoning capabilities (extended thinking) to
+    populate the thinking field.
 
     Example:
 
@@ -96,9 +106,10 @@ class ChainOfThought(Module):
             Default None (the model's own default).
         reasoning_effort (string): Optional. The reasoning effort for the LM call
             between ['minimal', 'low', 'medium', 'high', 'xhigh', 'disable', 'none'].
-            (Default to 'low'). If reasoning effort is none or disabled, a thinking
-            field is automatically added to the output data model. Otherwise,
-            the thinking field is automatically populated by the model's
+            (Default to the language model's own `reasoning_effort`, else 'low').
+            If reasoning effort is none or disabled, a thinking field is
+            automatically added to the output data model. Otherwise, the
+            thinking field is automatically populated by the model's
             reasoning content.
         use_inputs_schema (bool): Optional. Whether or not use the inputs schema in
             the prompt (Default to False) (see `Generator`).
@@ -166,10 +177,9 @@ class ChainOfThought(Module):
         self.max_tokens = max_tokens
         self.top_p = top_p
         self.top_k = top_k
-        # Default to "low" reasoning effort for ChainOfThought
-        if reasoning_effort is None:
-            reasoning_effort = "low"
-        self.reasoning_effort = reasoning_effort
+        self.reasoning_effort = resolve_reasoning_effort(
+            reasoning_effort, self.language_model
+        )
         self.use_inputs_schema = use_inputs_schema
         self.use_outputs_schema = use_outputs_schema
         self.return_inputs = return_inputs

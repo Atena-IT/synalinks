@@ -237,6 +237,68 @@ class SelfCritiqueModuleTest(testing.TestCase):
         self.assertEqual(mock_completion.call_count, 1)
         self.assertAlmostEqual(result.get("reward"), 0.9)
 
+    @patch("litellm.acompletion")
+    async def test_self_critique_follows_the_model_reasoning_effort(
+        self, mock_completion
+    ):
+        class Answer(DataModel):
+            answer: str = Field(description="The answer")
+
+        mock_completion.return_value = {
+            "choices": [
+                {"message": {"content": '{"reward": 0.9}', "reasoning_content": "native"}}
+            ]
+        }
+        for model_effort, effort, sent in (
+            ("high", None, "high"),
+            ("high", "medium", "medium"),
+            ("disable", "medium", "medium"),
+            (None, None, "low"),
+        ):
+            critique = SelfCritique(
+                language_model=LanguageModel(
+                    model="ollama_chat/qwen3:8b",
+                    supports_reasoning=True,
+                    reasoning_effort=model_effort,
+                ),
+                reasoning_effort=effort,
+            )
+            for module in (critique, SelfCritique.from_config(critique.get_config())):
+                with self.subTest(model=model_effort, module=effort):
+                    result = await module(Answer(answer="Paris"))
+                    self.assertEqual(
+                        mock_completion.call_args.kwargs["reasoning_effort"], sent
+                    )
+                    self.assertEqual(result.get("critique"), "native")
+
+    @patch("litellm.acompletion")
+    async def test_self_critique_writes_its_thinking_when_the_model_disables_reasoning(
+        self, mock_completion
+    ):
+        class Answer(DataModel):
+            answer: str = Field(description="The answer")
+
+        mock_completion.return_value = {
+            "choices": [
+                {"message": {"content": '{"thinking": "written", "reward": 0.9}'}}
+            ]
+        }
+        critique = SelfCritique(
+            language_model=LanguageModel(
+                model="ollama_chat/qwen3:8b",
+                supports_reasoning=True,
+                reasoning_effort="disable",
+            ),
+        )
+        for module in (critique, SelfCritique.from_config(critique.get_config())):
+            result = await module(Answer(answer="Paris"))
+            sent = mock_completion.call_args.kwargs
+            self.assertIs(sent["think"], False)
+            self.assertNotIn("reasoning_effort", sent)
+            schema = sent["response_format"]["json_schema"]["schema"]
+            self.assertEqual(list(schema["properties"]), ["thinking", "reward"])
+            self.assertEqual(result.get("critique"), "written")
+
 
 @patch.dict(os.environ, {"TYPESAFE_API_KEY": "test-key"})
 class SelfCritiqueWithDecisionModelTest(testing.TestCase):

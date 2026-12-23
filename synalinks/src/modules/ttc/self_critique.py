@@ -23,6 +23,7 @@ from synalinks.src.modules.decision_models.decision_model import score_schema
 from synalinks.src.modules.language_models import get as _get_lm
 from synalinks.src.modules.module import Module
 from synalinks.src.modules.ttc.chain_of_thought import Thinking
+from synalinks.src.modules.ttc.chain_of_thought import resolve_reasoning_effort
 from synalinks.src.saving import serialization_lib
 
 
@@ -200,8 +201,9 @@ class SelfCritique(Module):
     By default the language model thinks step by step about the inputs, then
     grades them with a `reward` between 0.0 and 1.0; the output holds that
     reasoning as `critique` and the `reward`. With a reasoning model, the
-    reasoning comes from its native thinking (`reasoning_effort`, default
-    `"low"`), so the model only writes the reward, which is faster.
+    reasoning comes from its native thinking (`reasoning_effort`, default to
+    the language model's own, else `"low"`), so the model only writes the
+    reward, which is faster.
 
     With `return_reward=False`, it writes an elaborated `critique` of the
     inputs instead, with no reward.
@@ -282,9 +284,10 @@ class SelfCritique(Module):
         reasoning_effort (string): Optional. The reasoning effort for the LM call
             between ['minimal', 'low', 'medium', 'high', 'xhigh', 'disable',
             'none', None].
-            Default to 'low': a reasoning model fills the `critique` from its
-            native reasoning. With 'none' or 'disable', the model writes its
-            step by step thinking as a regular field.
+            Default to the language model's own `reasoning_effort`, else 'low':
+            a reasoning model fills the `critique` from its native reasoning.
+            With 'none' or 'disable', the model writes its step by step
+            thinking as a regular field.
         use_inputs_schema (bool): Optional. Whether or not use the inputs schema in
             the prompt (Default to False) (see `Generator`).
         use_outputs_schema (bool): Optional. Whether or not use the outputs schema in
@@ -371,7 +374,9 @@ class SelfCritique(Module):
         self.top_p = top_p
         self.top_k = top_k
         # Like `ChainOfThought`: a reasoning model fills `thinking` natively.
-        self.reasoning_effort = "low" if reasoning_effort is None else reasoning_effort
+        self.reasoning_effort = resolve_reasoning_effort(
+            reasoning_effort, self.language_model
+        )
         self.use_inputs_schema = use_inputs_schema
         self.use_outputs_schema = use_outputs_schema
         self.return_reward = return_reward
