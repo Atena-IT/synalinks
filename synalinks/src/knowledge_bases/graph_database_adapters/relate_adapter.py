@@ -58,8 +58,8 @@ _RELATE_TYPES = {
 
 # Every search, upsert, GraphRAG and community method is inherited from
 # LadybugAdapter. Only the engine hooks are overridden here: the vector and
-# full-text index calls, the full-text query text, the schema registries
-# (Relate is schema-free) and the graph algorithms (networkx).
+# full-text index calls, the full-text query text and the schema registries
+# (Relate is schema-free).
 class RelateAdapter(LadybugAdapter):
     """Relate-backed implementation of `GraphDatabaseAdapter`.
 
@@ -87,8 +87,6 @@ class RelateAdapter(LadybugAdapter):
     - Nested properties (objects, lists of objects) are stored as JSON
       strings. Nodes and edges come back decoded, but a projected property
       in raw Cypher (`RETURN n.address`) is the JSON string.
-    - PageRank, Louvain and connected components run in Python (`networkx`),
-      in memory: expect them to be slow on large graphs.
     - Read-only `cypher()` also rejects a `CALL` to a procedure that writes.
 
     Example:
@@ -182,11 +180,10 @@ class RelateAdapter(LadybugAdapter):
                 Relate's default (``"standard-no-stop-words"``).
         """
         try:
-            import networkx
             import relate
         except ImportError as e:
             raise ImportError(
-                "RelateAdapter needs the `relate-db` and `networkx` packages: "
+                "RelateAdapter needs the `relate-db` package: "
                 "pip install 'synalinks[relate]'"
             ) from e
         if metric not in METRICS:
@@ -195,7 +192,6 @@ class RelateAdapter(LadybugAdapter):
                 f"(it has no dot-product index), got {metric!r}"
             )
         self._relate = relate
-        self._networkx = networkx
         self.uri = resolve_db_path(uri, scheme="relate", extension="relate", name=name)
         self.embedding_model = _get_em(embedding_model)
         self.entity_models = entity_models or []
@@ -635,91 +631,6 @@ class RelateAdapter(LadybugAdapter):
         result = self._con.execute(query, params, encode=False)
         records = [dict(zip(result.get_column_names(), row)) for row in result.get_all()]
         return format_search_results(records, output_format)
-
-    # ------------------------------------------------------------------
-    # Graph algorithms (none in Relate: networkx over the projection)
-    # ------------------------------------------------------------------
-
-    def _projection(self, node_labels: List[str], rel_labels: List[str]) -> tuple:
-        """``({node id: node}, [(source id, target id), ...])`` over the nodes
-        of ``node_labels`` and the edges of ``rel_labels`` between them."""
-        nodes: Dict[int, Dict[str, Any]] = {}
-        for label in node_labels:
-            for (node,) in self._con.execute(f"MATCH (n:{label}) RETURN n").get_all():
-                nodes[node["_ID"]["offset"]] = node
-        edges = []
-        for rel_label in rel_labels:
-            for source, target in self._con.execute(
-                f"MATCH (s)-[r:{rel_label}]->(o) RETURN id(s), id(o)"
-            ).get_all():
-                if source in nodes and target in nodes:
-                    edges.append((source, target))
-        return nodes, edges
-
-    def _community_rows(self, algorithm, node_labels, rel_labels, max_iterations):
-        """As Ladybug's ``algo`` extension reports them: Louvain over the
-        undirected graph (``max_iterations`` caps its levels), an isolated
-        node in community ``-1``; components numbered by their first node."""
-        nx = self._networkx
-        nodes, edges = self._projection(node_labels, rel_labels)
-        graph = nx.DiGraph()
-        graph.add_nodes_from(sorted(nodes))
-        graph.add_edges_from(edges)
-        if algorithm == "louvain":
-            undirected = nx.Graph()
-            undirected.add_nodes_from(graph)
-            for source, target in edges:  # parallel edges weigh more
-                weight = undirected.get_edge_data(source, target, {}).get("weight", 0)
-                undirected.add_edge(source, target, weight=weight + 1)
-            groups = nx.community.louvain_communities(
-                undirected, max_level=max_iterations, seed=0
-            )
-        elif algorithm == "weakly_connected_components":
-            groups = nx.weakly_connected_components(graph)
-        else:
-            groups = nx.strongly_connected_components(graph)
-        community = {}
-        for number, group in enumerate(sorted(groups, key=min)):
-            for node_id in group:
-                community[node_id] = number
-        if algorithm == "louvain":
-            community.update({n: -1 for n in graph if graph.degree(n) == 0})
-        return [(nodes[node_id], community[node_id]) for node_id in sorted(nodes)]
-
-    def _pagerank_rows(
-        self,
-        node_labels,
-        rel_labels,
-        *,
-        damping_factor,
-        max_iterations,
-        tolerance,
-        normalize_initial,
-    ):
-        """networkx PageRank; ranks sum to 1 whatever ``normalize_initial``.
-        ``tolerance`` bounds the L1 change between iterations, as in Ladybug.
-        When ``max_iterations`` ends before convergence, the ranks are those
-        of a single iteration, with a warning."""
-        nx = self._networkx
-        nodes, edges = self._projection(node_labels, rel_labels)
-        if not nodes:
-            return []
-        graph = nx.MultiDiGraph()
-        graph.add_nodes_from(sorted(nodes))
-        graph.add_edges_from(edges)
-        # networkx stops when the L1 change is below n * tol.
-        tol = 1e-6 if tolerance is None else tolerance / len(nodes)
-        try:
-            rank = nx.pagerank(
-                graph, alpha=damping_factor, max_iter=max_iterations, tol=tol
-            )
-        except nx.PowerIterationFailedConvergence:
-            warnings.warn(
-                f"PageRank did not converge within {max_iterations} iterations; "
-                f"returning the ranks of one iteration."
-            )
-            rank = nx.pagerank(graph, alpha=damping_factor, max_iter=1, tol=float("inf"))
-        return [(nodes[node_id], rank[node_id]) for node_id in sorted(nodes)]
 
     def _node_columns(self, label: str) -> set:
         return {

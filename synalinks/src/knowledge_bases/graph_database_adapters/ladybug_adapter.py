@@ -46,14 +46,12 @@ Deduplication model:
 
 References:
     * LadybugDB documentation: https://docs.ladybugdb.com
-    * ``algo`` extension (e.g. Louvain community detection):
-      https://docs.ladybugdb.com/extensions/algo/louvain/
+    * networkx (PageRank, community detection): https://networkx.org
 """
 
 import re
 import threading
 import time
-import uuid
 import warnings
 from contextlib import contextmanager
 from typing import Any
@@ -533,7 +531,7 @@ class LadybugAdapter(GraphDatabaseAdapter):
         # adapters, that is what turned a few seconds of real unavailability
         # into a CI job stuck for 30+ minutes. `LOAD` still runs every time
         # (cheap, local, and connection-scoped once installed).
-        for ext in ("vector", "fts", "algo"):
+        for ext in ("vector", "fts"):
             installed = _extension_install_ok.get(ext)
             if installed is None:
                 try:
@@ -543,7 +541,9 @@ class LadybugAdapter(GraphDatabaseAdapter):
                     installed = False
                     warnings.warn(
                         f"Ladybug extension {ext!r} unavailable: {e}. "
-                        f"{ext} queries will fail until the extension is loaded."
+                        f"{ext} queries will fail until the extension is loaded. "
+                        f"Ladybug only serves the extensions of its five newest "
+                        f"releases: on a 404, upgrade `ladybug`."
                     )
                 _extension_install_ok[ext] = installed
             if not installed:
@@ -1961,25 +1961,11 @@ class LadybugAdapter(GraphDatabaseAdapter):
     # Community detection
     # ------------------------------------------------------------------
 
-    # Each algo returns its community id under a different column,
-    # and the set of optional keyword args it accepts varies (probed
-    # against Ladybug's algo extension at the time of writing).
-    # Keeping the dispatch table-driven beats a chain of if/elif and
-    # makes it obvious which keys are forwarded to which algorithm.
-    _COMMUNITY_ALGORITHMS = {
-        "louvain": {
-            "column": "louvain_id",
-            "supported_params": {"maxIterations"},
-        },
-        "weakly_connected_components": {
-            "column": "group_id",
-            "supported_params": {"maxIterations"},
-        },
-        "strongly_connected_components": {
-            "column": "group_id",
-            "supported_params": {"maxIterations"},
-        },
-    }
+    _COMMUNITY_ALGORITHMS = (
+        "louvain",
+        "strongly_connected_components",
+        "weakly_connected_components",
+    )
 
     @staticmethod
     def _model_for_label(models, label: str) -> Optional[Any]:
@@ -2084,7 +2070,7 @@ class LadybugAdapter(GraphDatabaseAdapter):
         rel_labels: Optional[List[str]],
     ) -> tuple:
         """Normalize the (node_labels, rel_labels) arguments shared by
-        every algo-extension method.
+        every graph algorithm.
 
         Resolves ``None`` to "every existing table of this kind",
         sanitizes user-supplied label names, and drops anything that
@@ -2110,8 +2096,8 @@ class LadybugAdapter(GraphDatabaseAdapter):
 
     # Allowlists for the optional kwargs forwarded to Ladybug's
     # ``QUERY_FTS_INDEX`` / ``QUERY_VECTOR_INDEX`` procedures. Gated
-    # through ``_build_algo_kwargs`` (same mechanism as the algo procs)
-    # so unsupported keys are dropped rather than passed through blindly.
+    # through ``_build_algo_kwargs`` so unsupported keys are dropped rather
+    # than passed through blindly.
     # Keys mirror what ``_collect_fts_query_kwargs`` /
     # ``_collect_vector_query_kwargs`` emit.
     _FTS_QUERY_SUPPORTED_PARAMS = {
@@ -2206,15 +2192,14 @@ class LadybugAdapter(GraphDatabaseAdapter):
         supported: set,
     ) -> tuple:
         """Build the optional-keyword fragment forwarded to a Ladybug
-        algo procedure call.
+        index procedure call.
 
-        Ladybug algo procs (``LOUVAIN``, ``PAGE_RANK``, ...) accept
-        optional camelCase kwargs after the projection name; the
-        accepted set varies per procedure. This helper:
+        ``QUERY_FTS_INDEX`` and ``QUERY_VECTOR_INDEX`` accept optional
+        camelCase kwargs; the accepted set varies per procedure. This
+        helper:
 
           * filters ``kwargs`` to keys the procedure actually
-            supports (silently drops the rest; keeps the cross-algo
-            Python signature stable),
+            supports (silently drops the rest),
           * renders the fragment ``, k1 := $k1, k2 := $k2`` (empty
             string when nothing is forwarded so the caller can
             interpolate unconditionally),
@@ -2228,52 +2213,6 @@ class LadybugAdapter(GraphDatabaseAdapter):
         fragment = ", " + ", ".join(f"{k} := ${k}" for k in forwarded)
         return fragment, forwarded
 
-    @contextmanager
-    def _projected_graph(
-        self,
-        node_labels: List[str],
-        rel_labels: List[str],
-        *,
-        purpose: str = "algorithm",
-    ):
-        """Context-manage a Ladybug ``algo``-extension graph projection.
-
-        Most algo procedures (``LOUVAIN``, ``WEAKLY_CONNECTED_COMPONENTS``,
-        ``PAGE_RANK``, ...) take the *name* of a projected graph
-        rather than working off the live tables, so callers have to:
-        ``CALL PROJECT_GRAPH(name, [...], [...])`` → run algo → ``CALL
-        DROP_PROJECTED_GRAPH(name)``. Forgetting the drop leaves a
-        stale projection that breaks subsequent calls.
-
-        This helper:
-
-          * builds a unique projection name with a uuid suffix so two
-            concurrent calls don't collide,
-          * interpolates the label lists into the ``PROJECT_GRAPH``
-            call (Ladybug doesn't accept ``$``-parameter binding for
-            them, but the labels went through ``sanitize_label``
-            upstream, so they're injection-safe),
-          * yields the projection name to the caller,
-          * always drops the projection on exit, even if the algo
-            call raised.
-        """
-        node_list_lit = ", ".join(f"'{n}'" for n in node_labels)
-        rel_list_lit = ", ".join(f"'{r}'" for r in rel_labels)
-        proj_name = f"_proj_{uuid.uuid4().hex[:12]}"
-        try:
-            self._con.execute(
-                f"CALL PROJECT_GRAPH('{proj_name}', [{node_list_lit}], [{rel_list_lit}])"
-            )
-        except Exception as e:  # noqa: BLE001
-            raise RuntimeError(f"Failed to project graph for {purpose}: {e}") from e
-        try:
-            yield proj_name
-        finally:
-            try:
-                self._con.execute(f"CALL DROP_PROJECTED_GRAPH('{proj_name}')")
-            except Exception:  # noqa: BLE001
-                pass
-
     async def detect_communities(
         self,
         *,
@@ -2282,14 +2221,16 @@ class LadybugAdapter(GraphDatabaseAdapter):
         rel_labels: Optional[List[str]] = None,
         max_iterations: Optional[int] = None,
     ) -> KnowledgeGraphs:
-        """Run a community-detection algorithm via Ladybug's ``algo``
-        extension and return one `KnowledgeGraph` per
-        community.
+        """Run a community-detection algorithm and return one
+        `KnowledgeGraph` per community.
+
+        It runs in Python (`networkx`), in memory: expect Louvain to be
+        slow on large graphs.
 
         Algorithms:
 
-          * ``"louvain"``: modularity-based clustering. Ladybug's
-            implementation only supports a single node label at a
+          * ``"louvain"``: modularity-based clustering. Only
+            supports a single node label at a
             time; if ``node_labels`` resolves to more than one this
             method raises. Nodes with degree 0 are assigned community
             ``-1`` by Louvain; each such isolated node lands in its
@@ -2317,10 +2258,9 @@ class LadybugAdapter(GraphDatabaseAdapter):
                 project. Defaults to every existing one.
             rel_labels: Optional whitelist of REL tables to project.
                 Defaults to every existing one.
-            max_iterations: Optional upper bound on the algorithm's
-                iteration count. Forwarded to Ladybug's
-                ``maxIterations`` keyword arg. ``None`` defers to the
-                engine default.
+            max_iterations: Optional upper bound on Louvain's levels.
+                ``None`` runs until modularity stops improving. The
+                component algorithms ignore it.
 
         Returns:
             `KnowledgeGraphs`: one
@@ -2330,7 +2270,7 @@ class LadybugAdapter(GraphDatabaseAdapter):
         if algorithm not in self._COMMUNITY_ALGORITHMS:
             raise ValueError(
                 f"Unknown algorithm {algorithm!r}; expected one of "
-                f"{sorted(self._COMMUNITY_ALGORITHMS)}"
+                f"{list(self._COMMUNITY_ALGORITHMS)}"
             )
 
         sanitized_nodes, sanitized_rels = self._resolve_projection_labels(
@@ -2430,57 +2370,9 @@ class LadybugAdapter(GraphDatabaseAdapter):
             kgs.append(KnowledgeGraph(entities=entities, relations=relations))
         return KnowledgeGraphs(knowledge_graphs=kgs)
 
-    def _community_rows(
-        self,
-        algorithm: str,
-        node_labels: List[str],
-        rel_labels: List[str],
-        max_iterations: Optional[int],
-    ) -> List[tuple]:
-        """``[(node, community_id), ...]`` for every node of ``node_labels``,
-        computed by the ``algo`` extension. ``node`` is the raw node struct
-        (``_LABEL`` / ``_ID`` plus properties); Louvain gives isolated nodes
-        community ``-1``."""
-        algo_spec = self._COMMUNITY_ALGORITHMS[algorithm]
-        community_column = algo_spec["column"]
-
-        # Build the keyword-arg fragment from the user's params, but
-        # only forward keys the algorithm actually accepts. This keeps
-        # the cross-algorithm signature stable on our side while
-        # quietly dropping params Ladybug doesn't know about for the
-        # selected algo.
-        algo_kwargs: Dict[str, Any] = {}
-        if max_iterations is not None:
-            algo_kwargs["maxIterations"] = max_iterations
-        kwargs_fragment, kwargs_bind = self._build_algo_kwargs(
-            algo_kwargs, algo_spec["supported_params"]
-        )
-
-        with self._projected_graph(
-            node_labels, rel_labels, purpose="community detection"
-        ) as proj_name:
-            return self._con.execute(
-                f"CALL {algorithm.upper()}('{proj_name}'"
-                f"{kwargs_fragment}) "
-                f"RETURN node, {community_column} AS comm_id",
-                kwargs_bind,
-            ).get_all()
-
     # ------------------------------------------------------------------
     # PageRank
     # ------------------------------------------------------------------
-
-    # Keyword args Ladybug's ``PAGE_RANK`` procedure accepts. Probed
-    # at the time of writing; Ladybug rejects unknown keys with a
-    # binder exception, so the API surface is gated through
-    # ``_build_algo_kwargs`` rather than passing user input through
-    # blindly.
-    _PAGERANK_SUPPORTED_PARAMS = {
-        "dampingFactor",
-        "maxIterations",
-        "tolerance",
-        "normalizeInitial",
-    }
 
     async def pagerank(
         self,
@@ -2494,8 +2386,7 @@ class LadybugAdapter(GraphDatabaseAdapter):
         k: Optional[int] = None,
         output_format: str = "json",
     ):
-        """Rank entities by PageRank importance via Ladybug's ``algo``
-        extension.
+        """Rank entities by PageRank importance (`networkx`, in memory).
 
         Returns rows shaped like
         ``{<pk_column>: <pk_value>, "label": <label>, "node": <full node>,
@@ -2511,15 +2402,14 @@ class LadybugAdapter(GraphDatabaseAdapter):
                 projects every existing one.
             rel_labels: Optional whitelist of REL tables. ``None``
                 projects every existing one.
-            damping_factor: Ladybug's ``dampingFactor`` arg; 0.85 is
-                the standard textbook value.
-            max_iterations: Ladybug's ``maxIterations`` arg.
-            tolerance: Ladybug's ``tolerance`` arg: convergence
-                threshold for the L1 difference between iterations.
-                ``None`` defers to Ladybug's default.
-            normalize_initial: Ladybug's ``normalizeInitial`` arg:
-                whether to normalize the starting rank vector.
-                ``None`` defers to Ladybug's default.
+            damping_factor: Probability of following an edge vs
+                teleporting; 0.85 is the standard textbook value.
+            max_iterations: Upper bound on iterations. When it ends
+                before convergence, the ranks reached so far are
+                returned, with a warning.
+            tolerance: Convergence threshold for the L1 difference
+                between iterations. ``None`` means ``1e-6`` per node.
+            normalize_initial: No effect: ranks always sum to 1.
             k: Optional cap on returned rows. ``None`` returns every
                 ranked entity.
             output_format: ``"json"`` (default) or ``"csv"``.
@@ -2536,7 +2426,6 @@ class LadybugAdapter(GraphDatabaseAdapter):
             damping_factor=damping_factor,
             max_iterations=max_iterations,
             tolerance=tolerance,
-            normalize_initial=normalize_initial,
         )
 
         # Shape rows into [{<pk>: <pk_value>, "label": ..., "node": ...,
@@ -2560,35 +2449,104 @@ class LadybugAdapter(GraphDatabaseAdapter):
             records = records[:k]
         return format_search_results(records, output_format)
 
+    # ------------------------------------------------------------------
+    # Graph algorithms: networkx over the projection. Ladybug's own `algo`
+    # extension needs libraries it does not ship since 0.20 (libnetworkit,
+    # Arrow), so it does not load from a plain install on any platform.
+    # ------------------------------------------------------------------
+
+    def _projection(self, node_labels: List[str], rel_labels: List[str]) -> tuple:
+        """``({node id: node}, [(source id, target id), ...])`` over the nodes
+        of ``node_labels`` and the edges of ``rel_labels`` between them."""
+        nodes: Dict[tuple, Dict[str, Any]] = {}
+        for label in node_labels:
+            for (node,) in self._con.execute(f"MATCH (n:{label}) RETURN n").get_all():
+                nodes[self._internal_id_key(node["_ID"])] = node
+        edges = []
+        for rel_label in rel_labels:
+            for (edge,) in self._con.execute(
+                f"MATCH ()-[r:{rel_label}]->() RETURN r"
+            ).get_all():
+                source = self._internal_id_key(edge["_SRC"])
+                target = self._internal_id_key(edge["_DST"])
+                if source in nodes and target in nodes:
+                    edges.append((source, target))
+        return nodes, edges
+
+    def _community_rows(self, algorithm, node_labels, rel_labels, max_iterations):
+        """``[(node, community_id), ...]`` for every node of ``node_labels``;
+        ``node`` is the raw node struct (``_LABEL`` / ``_ID`` plus properties).
+        Louvain runs over the undirected graph (``max_iterations`` caps its
+        levels) and gives an isolated node community ``-1``; components are
+        numbered by their first node."""
+        import networkx as nx  # slow to import, so only when used
+
+        nodes, edges = self._projection(node_labels, rel_labels)
+        graph = nx.DiGraph()
+        graph.add_nodes_from(sorted(nodes))
+        graph.add_edges_from(edges)
+        if algorithm == "louvain":
+            undirected = nx.Graph()
+            undirected.add_nodes_from(graph)
+            for source, target in edges:  # parallel edges weigh more
+                weight = undirected.get_edge_data(source, target, {}).get("weight", 0)
+                undirected.add_edge(source, target, weight=weight + 1)
+            groups = nx.community.louvain_communities(
+                undirected, max_level=max_iterations, seed=0
+            )
+        elif algorithm == "weakly_connected_components":
+            groups = nx.weakly_connected_components(graph)
+        else:
+            groups = nx.strongly_connected_components(graph)
+        community = {}
+        for number, group in enumerate(sorted(groups, key=min)):
+            for node_id in group:
+                community[node_id] = number
+        if algorithm == "louvain":
+            community.update({n: -1 for n in graph if graph.degree(n) == 0})
+        return [(nodes[node_id], community[node_id]) for node_id in sorted(nodes)]
+
     def _pagerank_rows(
         self,
-        node_labels: List[str],
-        rel_labels: List[str],
+        node_labels,
+        rel_labels,
         *,
-        damping_factor: float,
-        max_iterations: int,
-        tolerance: Optional[float],
-        normalize_initial: Optional[bool],
-    ) -> List[tuple]:
-        """``[(node, rank), ...]`` for every node of ``node_labels``, computed
-        by the ``algo`` extension's ``PAGE_RANK``."""
-        algo_kwargs: Dict[str, Any] = {
-            "dampingFactor": damping_factor,
-            "maxIterations": max_iterations,
-        }
-        if tolerance is not None:
-            algo_kwargs["tolerance"] = tolerance
-        if normalize_initial is not None:
-            algo_kwargs["normalizeInitial"] = normalize_initial
-        kwargs_fragment, kwargs_bind = self._build_algo_kwargs(
-            algo_kwargs, self._PAGERANK_SUPPORTED_PARAMS
-        )
+        damping_factor,
+        max_iterations,
+        tolerance,
+    ):
+        """``[(node, rank), ...]`` for every node of ``node_labels``; ranks sum
+        to 1. ``tolerance`` bounds the L1 change between iterations."""
+        import networkx as nx  # slow to import, so only when used
 
-        with self._projected_graph(node_labels, rel_labels, purpose="pagerank") as proj:
-            return self._con.execute(
-                f"CALL PAGE_RANK('{proj}'{kwargs_fragment}) RETURN node, rank",
-                kwargs_bind,
-            ).get_all()
+        nodes, edges = self._projection(node_labels, rel_labels)
+        if not nodes:
+            return []
+        graph = nx.MultiDiGraph()
+        graph.add_nodes_from(sorted(nodes))
+        graph.add_edges_from(edges)
+        # networkx stops when the L1 change is below n * tol.
+        tol = 1e-6 if tolerance is None else tolerance / len(nodes)
+        try:
+            rank = nx.pagerank(
+                graph, alpha=damping_factor, max_iter=max_iterations, tol=tol
+            )
+        except nx.PowerIterationFailedConvergence:
+            warnings.warn(
+                f"PageRank did not converge within {max_iterations} iterations; "
+                f"returning the ranks reached so far."
+            )
+            # networkx drops them on failure: redo the iterations one by one.
+            rank = None
+            for _ in range(max(max_iterations, 1)):
+                rank = nx.pagerank(
+                    graph,
+                    alpha=damping_factor,
+                    max_iter=1,
+                    tol=float("inf"),
+                    nstart=rank,
+                )
+        return [(nodes[node_id], rank[node_id]) for node_id in sorted(nodes)]
 
     # ------------------------------------------------------------------
     # GraphRAG-style local / global search
