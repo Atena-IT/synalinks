@@ -7,6 +7,7 @@ import io
 import os
 import sys
 import tempfile
+import threading
 import unittest
 
 import numpy as np
@@ -31,6 +32,13 @@ from synalinks.src.utils.confinement_utils import confinement_available
 from synalinks.src.utils.confinement_utils import confinement_backend
 
 _TIMEOUT = 30.0
+
+
+def _finish_releases(timeout=30.0):
+    """Wait for the threads releasing the sandboxes collected so far."""
+    for thread in threading.enumerate():
+        if thread.name == "mirage-sandbox-release":
+            thread.join(timeout)
 
 
 def _stdout(execution):
@@ -67,6 +75,7 @@ class _SandboxTestCase(testing.TestCase):
     def tearDown(self):
         super().tearDown()
         gc.collect()
+        _finish_releases()
 
 
 class PinnedNamesTest(_SandboxTestCase):
@@ -2747,3 +2756,132 @@ class MountLeakTest(_SandboxTestCase):
         mountpoint = ws.synalinks_mountpoint
         self.assertFalse(os.path.ismount(mountpoint))
         self.assertFalse(os.path.exists(mountpoint))
+
+    def _left_behind(self, script):
+        """Run `script` in an interpreter of its own, and return which of the
+        paths it prints are still there once it has exited.
+
+        Looked up in the parent directory: a mount whose process is gone
+        fails every `stat`, so `os.path.exists` would call it removed.
+        """
+        import subprocess
+
+        out = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        paths = out.stdout.split()
+        self.assertTrue(paths)
+        return [p for p in paths if os.path.basename(p) in os.listdir(os.path.dirname(p))]
+
+    def test_collection_inside_a_pool_submit_does_not_deadlock(self):
+        # `submit` holds a lock shared by every thread pool of the process
+        # while it creates its future. A collection there runs the finalizer
+        # on that very thread, and Mirage's close needs a pool: done in place,
+        # it waits for itself. In a child, since the deadlock is for good.
+        left = self._left_behind(
+            "import concurrent.futures.thread as pools, faulthandler, gc, weakref\n"
+            "from unittest import mock\n"
+            "from synalinks.src.sandboxes.mirage_sandbox import MirageSandbox\n"
+            "class CollectingFuture(pools._base.Future):\n"
+            "    def __init__(self):\n"
+            "        gc.collect()\n"
+            "        super().__init__()\n"
+            "sandbox = MirageSandbox(require_confinement=False)\n"
+            "print(sandbox.hostdir, sandbox.fuse_mountpoint or '', flush=True)\n"
+            "gc.disable()\n"
+            "sandbox.cycle = sandbox\n"
+            "dropped = weakref.ref(sandbox)\n"
+            "del sandbox\n"
+            "assert dropped() is not None\n"
+            "faulthandler.dump_traceback_later(20, exit=True)\n"
+            "with pools.ThreadPoolExecutor(1) as pool:\n"
+            "    with mock.patch.object(pools._base, 'Future', CollectingFuture):\n"
+            "        future = pool.submit(int)\n"
+            "    assert dropped() is None\n"
+            "    assert future.result() == 0\n"
+        )
+        self.assertEqual(left, [])
+
+    def test_dropped_sandbox_is_unmounted_without_waiting_for_a_close(self):
+        # Mirage hands a close made elsewhere back to the loop that used the
+        # workspace, and waits for good if that loop ends before running it.
+        async def never():
+            await asyncio.Event().wait()
+
+        async def use():
+            sandbox = self._mounted_sandbox()
+            await sandbox.write("/a.txt", b"x")
+            sandbox.workspace.close = never
+            return sandbox
+
+        def drop(sandbox):
+            paths = (sandbox.hostdir, sandbox.workspace.synalinks_mountpoint)
+            del sandbox
+            return paths
+
+        async def drop_on_the_loop():
+            return drop(await use())
+
+        for hostdir, mountpoint in (
+            drop(asyncio.run(use())),
+            asyncio.run(drop_on_the_loop()),
+        ):
+            gc.collect()
+            _finish_releases(timeout=10)
+            self.assertFalse(os.path.ismount(mountpoint))
+            self.assertFalse(os.path.exists(mountpoint))
+            self.assertFalse(os.path.exists(hostdir))
+
+    def test_dropped_sandbox_stops_its_background_jobs(self):
+        # The loop that runs them may live on long after, as a server's does.
+        async def jobs_before_and_after(command):
+            sandbox = MirageSandbox(timeout=_TIMEOUT, confine=False)
+            await sandbox.run_bash(command)
+            before = len(asyncio.all_tasks()) - 1
+            sandbox.cycle = sandbox
+            del sandbox
+            await asyncio.to_thread(gc.collect)
+            for _ in range(100):
+                if len(asyncio.all_tasks()) == 1:
+                    break
+                await asyncio.sleep(0.1)
+            return before, len(asyncio.all_tasks()) - 1
+
+        for command in ("sleep 60 &", "sleep 60 & disown"):
+            with self.subTest(command=command):
+                before, after = asyncio.run(jobs_before_and_after(command))
+                self.assertGreater(before, 0)
+                self.assertEqual(after, 0)
+
+    def test_exit_releases_live_and_just_dropped_sandboxes(self):
+        left = self._left_behind(
+            "import gc\n"
+            "from synalinks.src.sandboxes.mirage_sandbox import MirageSandbox\n"
+            "live = MirageSandbox(require_confinement=False)\n"
+            "dropped = MirageSandbox(require_confinement=False)\n"
+            "for sandbox in (live, dropped):\n"
+            "    print(sandbox.hostdir, sandbox.fuse_mountpoint or '', flush=True)\n"
+            "del sandbox, dropped\n"
+            "gc.collect()\n"
+        )
+        self.assertEqual(left, [])
+
+    def test_release_runs_off_the_collecting_thread_unless_no_thread_starts(self):
+        from unittest import mock
+
+        from synalinks.src.sandboxes import mirage_sandbox
+
+        ran_on = []
+        with mock.patch.object(
+            mirage_sandbox,
+            "release_workspace",
+            side_effect=lambda state: ran_on.append(threading.current_thread().name),
+        ):
+            mirage_sandbox.finalize_workspace({})
+            _finish_releases()
+            no_thread = RuntimeError("can't start new thread")
+            with mock.patch.object(threading.Thread, "start", side_effect=no_thread):
+                mirage_sandbox.finalize_workspace({})
+        here = threading.current_thread().name
+        self.assertEqual(ran_on, ["mirage-sandbox-release", here])

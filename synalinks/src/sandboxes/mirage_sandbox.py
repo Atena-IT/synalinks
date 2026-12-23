@@ -1,6 +1,7 @@
 # License Apache 2.0: (c) 2025-2026 Yoan Sallami (Synalinks Team)
 
 import asyncio
+import atexit
 import base64
 import contextvars
 import dataclasses
@@ -17,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import warnings
@@ -93,6 +95,7 @@ try:
     from mirage.bridge.sync import run_async_from_sync
     from mirage.policy import Deny
     from mirage.policy import Policy
+    from mirage.shell.job_table import cancel_job
     from mirage.types import PathSpec
 
     class CutNetworkPolicy(Policy):
@@ -120,6 +123,7 @@ except (ImportError, OSError):  # pragma: no cover - mirage genuinely unusable
     RAMVFS = None
     Workspace = None
     run_async_from_sync = None
+    cancel_job = None
     PathSpec = None
     CutNetworkPolicy = None
 
@@ -242,22 +246,21 @@ def stop_loops(loops, timeout: float = 2.0) -> None:
             pass
 
 
-def sync_close_workspace(ws) -> None:
+def sync_close_workspace(ws, drain: bool = True) -> None:
     """Release a Mirage workspace's FUSE mount, from any context, never raising.
 
     ``Workspace.close`` is a coroutine, but the actual unmount (``fusermount -u``,
     or ``diskutil unmount`` on macOS) is also reachable synchronously, through
     ``remove_fuse_mount`` on each of the workspace's ``fuse_mountpoints``. So:
 
-    * with **no running loop** (a finalizer, ``gc.collect``, interpreter exit, or
-      a plain sync caller) we drive the full coroutine via ``asyncio.run``:
-      unmount *and* cache drain;
+    * with **no running loop** (a plain sync caller) we drive the full coroutine
+      via ``asyncio.run``: unmount *and* cache drain;
     * with a **loop already running** (called from inside async code) we can't
       block on it, so we release the mounts synchronously via
       ``remove_fuse_mount`` and skip the best-effort cache drain.
 
     Either way the FUSE mount is dropped, which is what prevents the leak that
-    exhausts ``mount_max``.
+    exhausts ``mount_max``. ``drain=False`` only releases the mounts, loop or not.
     """
     if ws is None:
         return
@@ -267,7 +270,7 @@ def sync_close_workspace(ws) -> None:
     except RuntimeError:
         loop = None
     closed = False
-    if loop is None:
+    if loop is None and drain:
         try:
             result = ws.close()
             if inspect.isawaitable(result):
@@ -276,7 +279,7 @@ def sync_close_workspace(ws) -> None:
         except Exception:  # noqa: BLE001 - fall through to a forced unmount
             pass
     if not closed:
-        # A loop is running, or the coroutine could not be driven: unmount
+        # A loop is running, or the coroutine was not driven: unmount
         # now. Discarding the `ws.close()` coroutine here instead would leak
         # the mount, which on macOS exhausts macFUSE's 64 devices within one
         # test run.
@@ -289,8 +292,27 @@ def sync_close_workspace(ws) -> None:
     stop_loops(serving)
 
 
+def release_workspace(state: dict) -> None:
+    """Release a dropped sandbox's jobs, mount + hostdir, on the calling thread.
+
+    Without Mirage's ``close``: it is handed to the loop that used the
+    workspace, and waits for good if that loop ends before running it. So the
+    background jobs, which run for as long as that loop does, are only asked
+    to stop.
+    """
+    ws = state.get("ws")
+    try:
+        table = ws.job_table
+        for job in [*table.all_running_jobs(), *getattr(table, "_disowned", ())]:
+            cancel_job(job)
+    except Exception:  # noqa: BLE001 - teardown must not raise
+        pass
+    sync_close_workspace(ws, drain=False)
+    rmtree(state.get("hostdir"))
+
+
 def finalize_workspace(state: dict) -> None:
-    """``weakref.finalize`` callback: release a dropped sandbox's mount + hostdir.
+    """``weakref.finalize`` callback: `release_workspace`, on a thread of its own.
 
     Runs when a :class:`MirageSandbox` is garbage-collected without an explicit
     ``close()`` (and, because ``weakref.finalize`` also fires pending callbacks
@@ -298,9 +320,33 @@ def finalize_workspace(state: dict) -> None:
     never references the sandbox, so it does not keep it alive; ``reset`` /
     ``rebuild_workspace`` mutate it in place so this always releases the
     *current* workspace.
+
+    A collection interrupts whatever its thread was doing, locks held: inside
+    ``ThreadPoolExecutor.submit``, the one every pool of the process shares. A
+    release waiting there on anything that needs a pool (Mirage's close, a mount
+    that will not go) stops them all for good. So the collecting thread never
+    waits for it, except at exit, when a new thread would be killed midway.
     """
-    sync_close_workspace(state.get("ws"))
-    rmtree(state.get("hostdir"))
+
+    def release() -> None:
+        try:
+            release_workspace(state)
+        finally:
+            atexit.unregister(thread.join)
+
+    if threading.main_thread().is_alive():
+        # A daemon joined at exit, as starting any other thread takes a lock of
+        # `threading` (3.12) that the collection may have interrupted as well.
+        thread = threading.Thread(
+            target=release, name="mirage-sandbox-release", daemon=True
+        )
+        atexit.register(thread.join)
+        try:
+            thread.start()
+            return
+        except RuntimeError:  # no thread to be had
+            atexit.unregister(thread.join)
+    release_workspace(state)
 
 
 # Confinement config for the *currently executing* shell command of a confined
