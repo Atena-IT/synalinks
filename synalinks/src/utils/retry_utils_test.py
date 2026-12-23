@@ -117,3 +117,11 @@ class RefusedTest(testing.TestCase):
             ),
         ):
             self.assertFalse(retry_utils.refused(exc))
+
+    def test_the_exception_already_being_handled_does_not_count(self):
+        # A fallback runs while the first model's exception is handled: Python
+        # chains that one to each of the fallback's own.
+        primary = _Status(401)
+        exc = _raised_from(_Status(503), primary)
+        self.assertFalse(retry_utils.refused(exc, handled=primary))
+        self.assertTrue(retry_utils.refused(_Status(401), handled=primary))

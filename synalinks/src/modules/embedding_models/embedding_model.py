@@ -2,6 +2,7 @@
 
 import copy
 import logging
+import sys
 import time
 import warnings
 
@@ -340,6 +341,7 @@ class EmbeddingModel(Module):
     async def _call_with_retry(self, texts, **kwargs):
         """Perform the embedding call with tenacity retry logic."""
         logger = logging.getLogger(__name__)
+        handled = sys.exc_info()[1]  # As a fallback: the first model's error.
 
         @retry(
             stop=stop_after_attempt(self.retry),
@@ -347,7 +349,7 @@ class EmbeddingModel(Module):
             # throttling); fall back to exponential backoff for other errors.
             wait=rate_limit_aware_wait(max_wait=self.retry_max_wait),
             # A rejected key, no credits, a model not allowed: not sent again.
-            retry=retry_if_exception(lambda exc: not refused(exc)),
+            retry=retry_if_exception(lambda exc: not refused(exc, handled)),
             before_sleep=before_sleep_log(logger, logging.WARNING),
             reraise=True,
         )
