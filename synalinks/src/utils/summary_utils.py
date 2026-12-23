@@ -33,7 +33,7 @@ def _ref_name(ref):
     return ref.rsplit("/", 1)[-1]
 
 
-def _schema_type_str(prop):
+def schema_type_str(prop):
     """Return a short, Pydantic-like type annotation for a property schema.
 
     Maps JSON-schema constructs onto familiar Python typing notation:
@@ -50,9 +50,9 @@ def _schema_type_str(prop):
     if all_of and len(all_of) == 1 and "$ref" in all_of[0]:
         return _ref_name(all_of[0]["$ref"])
     if "anyOf" in prop:
-        return " | ".join(_schema_type_str(p) for p in prop["anyOf"])
+        return " | ".join(schema_type_str(p) for p in prop["anyOf"])
     if "oneOf" in prop:
-        return " | ".join(_schema_type_str(p) for p in prop["oneOf"])
+        return " | ".join(schema_type_str(p) for p in prop["oneOf"])
     if "const" in prop:
         return f"Literal[{prop['const']!r}]"
     if "enum" in prop:
@@ -63,14 +63,14 @@ def _schema_type_str(prop):
     if type_ == "array":
         items = prop.get("items")
         if isinstance(items, dict) and items:
-            return f"list[{_schema_type_str(items)}]"
+            return f"list[{schema_type_str(items)}]"
         return "list"
     if type_ == "object":
         if "properties" in prop:
             return prop.get("title", "object")
         additional = prop.get("additionalProperties")
         if isinstance(additional, dict) and additional:
-            return f"dict[str, {_schema_type_str(additional)}]"
+            return f"dict[str, {schema_type_str(additional)}]"
         return "dict"
     if type_ is None:
         return "Any"
@@ -135,14 +135,14 @@ def beautify_schema(schema):
 
         props = obj.get("properties")
         if not props:
-            blocks.append(f"{title}: {_schema_type_str(obj)}")
+            blocks.append(f"{title}: {schema_type_str(obj)}")
             return
 
         required = set(obj.get("required", []))
         lines = [f"{title}:"]
         nested = []
         for field_name, field_schema in props.items():
-            type_str = _schema_type_str(field_schema)
+            type_str = schema_type_str(field_schema)
             has_default = isinstance(field_schema, dict) and "default" in field_schema
             if has_default:
                 # `name: type = <default>`; the value carries the optionality.
@@ -406,8 +406,9 @@ def print_summary(
 
     # Create a rich console for printing. Capture for non-interactive logging.
     if print_fn:
+        # As wide as the table: with no terminal, rich would crop it to 80.
         console = rich.console.Console(
-            highlight=False, force_terminal=False, color_system=None
+            highlight=False, force_terminal=False, color_system=None, width=line_length
         )
         console.begin_capture()
     else:
@@ -417,6 +418,13 @@ def print_summary(
     console.print(f"Program: {rich.markup.escape(program.name)}")
     console.print(f"description: '{rich.markup.escape(program.description)}'")
     console.print(table)
+
+    # Hand the captured summary to print_fn: it was captured for it.
+    if print_fn:
+        if print_fn is io_utils.print_msg:
+            print_fn(console.end_capture(), line_break=False)
+        else:
+            print_fn(console.end_capture())
 
 
 def get_module_index_bound_by_module_name(modules, module_range=None):

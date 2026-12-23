@@ -2317,6 +2317,29 @@ class _ThoughtAnswer(DataModel):
     answer: str
 
 
+class FallbackRetryTest(testing.TestCase):
+    @patch("litellm.acompletion")
+    async def test_fallback_still_retries_after_a_refused_key(self, mock_completion):
+        mock_completion.side_effect = [
+            _StatusError(401),
+            _StatusError(503),
+            {"choices": [{"message": {"content": "ok"}}]},
+        ]
+        lm = LanguageModel(
+            model="openai/primary",
+            retry_max_wait=0,
+            fallback=LanguageModel(model="openai/second", retry=3, retry_max_wait=0),
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = await lm(_question())
+        self.assertEqual(
+            [c.kwargs["model"] for c in mock_completion.call_args_list],
+            ["openai/primary", "openai/second", "openai/second"],
+        )
+        self.assertEqual(result.get("content"), "ok")
+
+
 class FallbackSchemaTest(testing.TestCase):
     @patch("litellm.acompletion")
     async def test_fallback_receives_the_callers_schema(self, mock_completion):

@@ -337,12 +337,15 @@ class Module(BackendModule, Operation, SynalinksSaveable):
             (dict): A dict containing the input schema associated with the module.
         """
         if self._build_schemas_dict is not None:
-            if len(self._build_schemas_dict) == 1:
-                return {
-                    "input_schema": tuple(self._build_schemas_dict.values())[0],
-                }
+            # `build()` was given data models, the config holds their JSON schemas.
+            schemas = tree.map_structure(
+                lambda x: x.get_schema() if hasattr(x, "get_schema") else x,
+                self._build_schemas_dict,
+            )
+            if len(schemas) == 1:
+                return {"input_schema": tuple(schemas.values())[0]}
             else:
-                return {"schemas_dict": self._build_schemas_dict}
+                return {"schemas_dict": schemas}
 
     def build_from_config(self, config):
         """Builds the module's states with the supplied config dict.
@@ -964,10 +967,11 @@ class Module(BackendModule, Operation, SynalinksSaveable):
 
         # If the module has a build method, call it with our input schemas.
         if not utils.is_default(self.build):
-            if len(call_spec.first_arg) == 1:
-                await self.build(call_spec.first_arg[0])
+            first_arg = call_spec.first_arg
+            if isinstance(first_arg, (list, tuple)) and len(first_arg) == 1:
+                await self.build(first_arg[0])
             else:
-                await self.build(call_spec.first_arg)
+                await self.build(first_arg)
             # Check input spec again (after build, since self.input_spec
             # may have been updated
             self._assert_input_compatibility(call_spec.first_arg)

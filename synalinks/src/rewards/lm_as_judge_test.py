@@ -49,7 +49,7 @@ class LMAsJudgeTest(testing.TestCase):
         y_pred = inputs + y_pred
 
         expected_string = (
-            """{"critique": "The answer is correct so we can attribute a high reward", """
+            """{"thinking": "The answer is correct so we can attribute a high reward", """
             """"reward": 20}"""
         )
 
@@ -97,7 +97,7 @@ class LMAsJudgeTest(testing.TestCase):
 
         mock_completion.return_value = {
             "choices": [
-                {"message": {"content": '{"critique": "Close enough.", "reward": 7}'}}
+                {"message": {"content": '{"thinking": "Close enough.", "reward": 7}'}}
             ]
         }
         score = await reward(y_true=Answer(answer="Paris"), y_pred=Answer(answer="paris"))
@@ -115,8 +115,8 @@ class LMAsJudgeTest(testing.TestCase):
         # Exactly one LM call per evaluation, including the very first one:
         # building the judge program must trace symbolically, not call the LM.
         mock_completion.side_effect = [
-            {"choices": [{"message": {"content": '{"critique": "bad", "reward": 1}'}}]},
-            {"choices": [{"message": {"content": '{"critique": "top", "reward": 5}'}}]},
+            {"choices": [{"message": {"content": '{"thinking": "bad", "reward": 1}'}}]},
+            {"choices": [{"message": {"content": '{"thinking": "top", "reward": 5}'}}]},
         ]
         low = await reward(y_true=Answer(answer="a"), y_pred=Answer(answer="b"))
         high = await reward(y_true=Answer(answer="a"), y_pred=Answer(answer="a"))
@@ -153,7 +153,7 @@ class LMAsJudgeTest(testing.TestCase):
 
         mock_completion.return_value = {
             "choices": [
-                {"message": {"content": '{"critique": "Plausible.", "reward": 20}'}}
+                {"message": {"content": '{"thinking": "Plausible.", "reward": 20}'}}
             ]
         }
         score = await reward(y_true=None, y_pred=Answer(answer="Paris"))
@@ -193,6 +193,49 @@ class LMAsJudgeTest(testing.TestCase):
         self.assertIsInstance(rewards.get("lm_as_judge"), LMAsJudge)
 
     @patch("litellm.acompletion")
+    async def test_lm_as_judge_follows_the_model_reasoning_effort(self, mock_completion):
+        class Answer(DataModel):
+            answer: str = Field(description="The answer")
+
+        mock_completion.return_value = {
+            "choices": [{"message": {"content": '{"thinking": "ok", "reward": 1.0}'}}]
+        }
+        reward = LMAsJudge(
+            language_model=LanguageModel(
+                model="ollama_chat/qwen3:8b",
+                supports_reasoning=True,
+                reasoning_effort="high",
+            )
+        )
+        for judge in (reward, rewards.deserialize(rewards.serialize(reward))):
+            await judge(y_true=None, y_pred=Answer(answer="Paris"))
+            self.assertEqual(mock_completion.call_args.kwargs["reasoning_effort"], "high")
+
+    @patch("litellm.acompletion")
+    async def test_lm_as_judge_takes_a_level_only_the_provider_knows(
+        self, mock_completion
+    ):
+        class Answer(DataModel):
+            answer: str = Field(description="The answer")
+
+        mock_completion.return_value = {
+            "choices": [{"message": {"content": '{"thinking": "ok", "reward": 1.0}'}}]
+        }
+        reward = LMAsJudge(
+            language_model=LanguageModel(
+                model="groq/qwen/qwen3-32b",
+                supports_reasoning=True,
+                reasoning_effort="default",
+            )
+        )
+        for judge in (reward, rewards.deserialize(rewards.serialize(reward))):
+            score = await judge(y_true=None, y_pred=Answer(answer="Paris"))
+            self.assertEqual(score, 1.0)
+            sent = mock_completion.call_args.kwargs
+            level = {**(sent.get("extra_body") or {}), **sent}["reasoning_effort"]
+            self.assertEqual(level, "default")
+
+    @patch("litellm.acompletion")
     async def test_lm_as_judge_labels_input_output_and_gold(self, mock_completion):
         # A chat program's judge sees the conversation (`input_`), the reply
         # (`output_`) and the reference (`gold_`), in one user turn.
@@ -202,7 +245,7 @@ class LMAsJudgeTest(testing.TestCase):
         y_pred = ChatMessage(role="assistant", content="The capital of France is Paris.")
         y_true = ChatMessage(role="assistant", content="Paris.")
         mock_completion.return_value = {
-            "choices": [{"message": {"content": '{"critique": "Ok", "reward": 1.0}'}}]
+            "choices": [{"message": {"content": '{"thinking": "Ok", "reward": 1.0}'}}]
         }
 
         reward = LMAsJudge(language_model=LanguageModel(model="ollama/mistral"))
@@ -242,7 +285,7 @@ class LMAsJudgeTest(testing.TestCase):
         program.compile(reward=LMAsJudge(language_model=language_model))
         mock_completion.side_effect = [
             {"choices": [{"message": {"content": '{"answer": "Paris"}'}}]},
-            {"choices": [{"message": {"content": '{"critique": "Ok", "reward": 1.0}'}}]},
+            {"choices": [{"message": {"content": '{"thinking": "Ok", "reward": 1.0}'}}]},
         ]
 
         await program.evaluate(
@@ -268,7 +311,7 @@ class LMAsJudgeTest(testing.TestCase):
             answer: str = Field(description="The answer")
 
         mock_completion.return_value = {
-            "choices": [{"message": {"content": '{"critique": "Ok", "reward": 1.0}'}}]
+            "choices": [{"message": {"content": '{"thinking": "Ok", "reward": 1.0}'}}]
         }
         reward = LMAsJudge(
             language_model=LanguageModel(model="ollama/mistral"),
@@ -300,7 +343,7 @@ class JudgeMaskTest(testing.TestCase):
     @patch("litellm.acompletion")
     async def test_masks_name_the_prefixed_fields(self, mock_completion):
         mock_completion.return_value = {
-            "choices": [{"message": {"content": '{"critique": "Ok", "reward": 1.0}'}}]
+            "choices": [{"message": {"content": '{"thinking": "Ok", "reward": 1.0}'}}]
         }
         x = self.Query(query="Capital?", context="HUGE")
         y_pred = self.Answer(thinking="hmm", answer="Paris")
