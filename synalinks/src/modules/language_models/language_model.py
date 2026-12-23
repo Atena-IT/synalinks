@@ -697,8 +697,9 @@ class LanguageModel(Module):
     A provider-specific setting passed explicitly (e.g. `thinking={...}` or
     `extra_body`) is sent as is and wins over `reasoning_effort`.
 
-    Claude 4.5 and older refuse a forced tool call while they reason: a
-    `tool_choice` that forces one is then sent as `"auto"`.
+    Claude 4.5 and older refuse some settings while they reason:
+    `temperature` and `top_k` are then ignored (not sent), and a
+    `tool_choice` that forces a call is sent as `"auto"`.
 
     ```python
     import synalinks
@@ -1236,7 +1237,9 @@ class LanguageModel(Module):
                     if isinstance(required, list) and "thinking" in required:
                         required.remove("thinking")
         if "claude" in self.model and (thinking or {}).get("type") == "enabled":
-            # On a thinking budget (Claude 4.5 and older), a forced call is refused.
+            # On a thinking budget (Claude 4.5 and older), these are refused.
+            kwargs.pop("temperature", None)
+            kwargs.pop("top_k", None)
             choice = kwargs.get("tool_choice")
             kind = choice.get("type") if isinstance(choice, dict) else choice
             if kind not in (None, "auto", "none"):

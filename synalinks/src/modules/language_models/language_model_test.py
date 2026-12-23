@@ -2259,6 +2259,47 @@ class BuildRequestTest(testing.TestCase):
                 )
                 self.assertEqual(built["tool_choice"], sent)
 
+    async def test_claude_on_a_thinking_budget_gets_no_temperature_nor_top_k(self):
+        sonnet, high = "anthropic/claude-sonnet-4-5", {"reasoning_effort": "high"}
+        sampling = {"temperature": 0.2, "top_k": 5}
+        for model, defaults, per_call, sent in (
+            (sonnet, high, sampling, {}),
+            (sonnet, {**high, **sampling}, {}, {}),
+            (sonnet, {"thinking": {"type": "enabled", "budget_tokens": 9}}, sampling, {}),
+            # No thinking, or an adaptive one: sent as given.
+            (sonnet, {}, sampling, sampling),
+            (sonnet, {"reasoning_effort": "none"}, sampling, sampling),
+            ("anthropic/claude-opus-4-6", high, sampling, sampling),
+        ):
+            with self.subTest(model=model, defaults=defaults):
+                lm = LanguageModel(model=model, supports_reasoning=True, **defaults)
+                built = await lm.build_request(_question(), max_tokens=9000, **per_call)
+                got = {k: built[k] for k in ("temperature", "top_k") if k in built}
+                self.assertEqual(got, sent)
+                self.assertEqual(built["max_tokens"], 9000)
+                if defaults.get("reasoning_effort") == "high":
+                    self.assertEqual(built["reasoning_effort"], "high")
+
+    @patch("litellm.acompletion")
+    async def test_the_fallback_of_a_thinking_claude_keeps_the_temperature(
+        self, mock_completion
+    ):
+        mock_completion.side_effect = [
+            RuntimeError("down"),
+            {"choices": [{"message": {"content": "ok"}}]},
+        ]
+        lm = LanguageModel(
+            model="anthropic/claude-sonnet-4-5",
+            supports_reasoning=True,
+            reasoning_effort="high",
+            retry=1,
+            fallback=LanguageModel(model="openai/gpt-4o-mini"),
+        )
+        await lm(_question(), temperature=0.2)
+        claude, fallback = (call.kwargs for call in mock_completion.call_args_list)
+        self.assertNotIn("temperature", claude)
+        self.assertEqual(fallback["temperature"], 0.2)
+
     @patch("litellm.acompletion")
     async def test_build_request_keeps_another_providers_own_shape(self, mock_completion):
         mock_completion.return_value = {
