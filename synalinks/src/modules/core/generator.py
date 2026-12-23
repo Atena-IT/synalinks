@@ -319,11 +319,11 @@ class Generator(Module):
             Default to None: when None it is NOT sent, so the model's own
             generation defaults apply (e.g. a vLLM-served model uses its
             `generation_config.json`). Set a float to override. Ignored, like
-            `top_k`, by Claude 4.5 and older while they reason (see
-            `LanguageModel`).
+            `top_k`, by a Claude that reasons (see `LanguageModel`).
         max_tokens (int): Optional. Cap on the number of tokens generated. Default
             to None (not sent → the provider/model default). Set it to bound
-            runaway / looping generations.
+            runaway / looping generations. Raised for a Claude whose thinking
+            budget would not fit in it (see `LanguageModel`).
         top_p (float): Optional. Nucleus-sampling top-p. Default None (not sent →
             model default).
         top_k (int): Optional. Top-k sampling. Default None (not sent → model

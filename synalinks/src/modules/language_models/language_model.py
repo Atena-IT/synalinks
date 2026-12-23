@@ -697,9 +697,11 @@ class LanguageModel(Module):
     A provider-specific setting passed explicitly (e.g. `thinking={...}` or
     `extra_body`) is sent as is and wins over `reasoning_effort`.
 
-    Claude 4.5 and older refuse some settings while they reason:
-    `temperature` and `top_k` are then ignored (not sent), and a
-    `tool_choice` that forces a call is sent as `"auto"`.
+    Claude refuses some settings while it reasons: `temperature` and `top_k`
+    are then ignored (not sent). Claude 4.5 and older reason on a budget of
+    tokens that counts in `max_tokens`: a `max_tokens` that is not above the
+    budget is raised by it, and a `tool_choice` that forces a call is sent as
+    `"auto"`.
 
     ```python
     import synalinks
@@ -1236,10 +1238,16 @@ class LanguageModel(Module):
                     required = schema.get("required")
                     if isinstance(required, list) and "thinking" in required:
                         required.remove("thinking")
-        if "claude" in self.model and (thinking or {}).get("type") == "enabled":
-            # On a thinking budget (Claude 4.5 and older), these are refused.
+        thinks = (thinking or {}).get("type") if "claude" in self.model else None
+        if thinks in ("enabled", "adaptive"):
+            # A Claude that thinks refuses these.
             kwargs.pop("temperature", None)
             kwargs.pop("top_k", None)
+        if thinks == "enabled":
+            # On a budget (4.5 and older), so are a cap within it and a forced call.
+            budget = thinking.get("budget_tokens") or 0
+            if kwargs.get("max_tokens") and kwargs["max_tokens"] <= budget:
+                kwargs["max_tokens"] += budget
             choice = kwargs.get("tool_choice")
             kind = choice.get("type") if isinstance(choice, dict) else choice
             if kind not in (None, "auto", "none"):

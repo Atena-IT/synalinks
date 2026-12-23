@@ -2259,17 +2259,18 @@ class BuildRequestTest(testing.TestCase):
                 )
                 self.assertEqual(built["tool_choice"], sent)
 
-    async def test_claude_on_a_thinking_budget_gets_no_temperature_nor_top_k(self):
+    async def test_a_thinking_claude_gets_no_temperature_nor_top_k(self):
         sonnet, high = "anthropic/claude-sonnet-4-5", {"reasoning_effort": "high"}
         sampling = {"temperature": 0.2, "top_k": 5}
         for model, defaults, per_call, sent in (
             (sonnet, high, sampling, {}),
             (sonnet, {**high, **sampling}, {}, {}),
             (sonnet, {"thinking": {"type": "enabled", "budget_tokens": 9}}, sampling, {}),
-            # No thinking, or an adaptive one: sent as given.
+            ("anthropic/claude-opus-4-6", high, sampling, {}),
+            # No thinking: sent as given.
             (sonnet, {}, sampling, sampling),
             (sonnet, {"reasoning_effort": "none"}, sampling, sampling),
-            ("anthropic/claude-opus-4-6", high, sampling, sampling),
+            ("anthropic/claude-opus-4-6", {}, sampling, sampling),
         ):
             with self.subTest(model=model, defaults=defaults):
                 lm = LanguageModel(model=model, supports_reasoning=True, **defaults)
@@ -2279,6 +2280,25 @@ class BuildRequestTest(testing.TestCase):
                 self.assertEqual(built["max_tokens"], 9000)
                 if defaults.get("reasoning_effort") == "high":
                     self.assertEqual(built["reasoning_effort"], "high")
+
+    async def test_the_thinking_budget_of_claude_is_added_to_a_smaller_max_tokens(self):
+        sonnet, high = "anthropic/claude-sonnet-4-5", {"reasoning_effort": "high"}
+        budget = {"thinking": {"type": "enabled", "budget_tokens": 2000}}
+        for model, defaults, max_tokens, sent in (
+            (sonnet, budget, 500, 2500),
+            (sonnet, budget, 2000, 4000),
+            (sonnet, high, 500, 500 + 4096),
+            # Room enough, no budget, or no cap: as given.
+            (sonnet, budget, 2001, 2001),
+            (sonnet, {}, 500, 500),
+            ("anthropic/claude-opus-4-6", high, 500, 500),
+            (sonnet, budget, None, None),
+        ):
+            with self.subTest(model=model, defaults=defaults, max_tokens=max_tokens):
+                lm = LanguageModel(model=model, supports_reasoning=True, **defaults)
+                cap = {} if max_tokens is None else {"max_tokens": max_tokens}
+                built = await lm.build_request(_question(), **cap)
+                self.assertEqual(built.get("max_tokens"), sent)
 
     @patch("litellm.acompletion")
     async def test_the_fallback_of_a_thinking_claude_keeps_the_temperature(
