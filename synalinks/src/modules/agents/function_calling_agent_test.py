@@ -1409,10 +1409,10 @@ class AnswerInTheLoopTest(testing.TestCase):
     """
 
     @staticmethod
-    async def _agent(name, **kwargs):
+    async def _agent(name, language_model=None, **kwargs):
         inputs = Input(data_model=ChatMessages)
         outputs = await FunctionCallingAgent(
-            language_model=LanguageModel(model="ollama/mistral"),
+            language_model=language_model or LanguageModel(model="ollama/mistral"),
             tools=[Tool(calculate)],
             **kwargs,
         )(inputs)
@@ -1541,6 +1541,45 @@ class AnswerInTheLoopTest(testing.TestCase):
             self.assertEqual(names, ["calculate", "final_answer"])
         third = mock_completion.call_args_list[2].kwargs["messages"]
         self.assertIn("does not fit the required structure", str(third[-1]["content"]))
+
+    @patch("litellm.acompletion")
+    async def test_a_thinking_claude_uses_its_tools_before_a_structured_answer(
+        self, mock_completion
+    ):
+        class Answer(DataModel):
+            answer: str = Field(description="The answer")
+
+        agent = await self._agent(
+            "answer_output_tool_thinking",
+            language_model=LanguageModel(
+                model="anthropic/claude-sonnet-4-5",
+                supports_reasoning=True,
+                reasoning_effort="high",
+                retry=1,
+            ),
+            data_model=Answer,
+            autonomous=True,
+            max_iterations=3,
+        )
+        steps = iter(
+            [
+                {"name": "calculate", "arguments": {"expression": "10 + 20"}},
+                {"name": "final_answer", "arguments": {"answer": "30"}},
+            ]
+        )
+
+        async def claude(**kwargs):
+            if "tools" not in kwargs:
+                return _lm_response(content='{"answer": "a guess, without the tool"}')
+            # Claude refuses a forced tool while it thinks on a budget.
+            if kwargs["reasoning_effort"] and kwargs["tool_choice"] != "auto":
+                raise ValueError("400: tool_choice forces tool use")
+            return _lm_response(tool_calls=[next(steps)])
+
+        mock_completion.side_effect = claude
+        result = await agent(self._ask())
+        self.assertEqual(result.get("answer"), "30")
+        self.assertEqual(mock_completion.call_count, 2)
 
     @patch("litellm.acompletion")
     async def test_interactive_structured_answer_is_a_call_to_the_output_tool(

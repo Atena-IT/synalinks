@@ -2219,6 +2219,46 @@ class BuildRequestTest(testing.TestCase):
         )
         self.assertNotIn("reasoning_effort", built)
 
+    async def test_claude_on_a_thinking_budget_is_not_forced_to_call_a_tool(self):
+        named = {"type": "function", "function": {"name": "search"}}
+        sonnet, budget = "anthropic/claude-sonnet-4-5", {"budget_tokens": 2000}
+        for model, defaults, tool_choice, sent in (
+            (sonnet, {"reasoning_effort": "high"}, "required", "auto"),
+            (sonnet, {"reasoning_effort": "high"}, named, "auto"),
+            (sonnet, {"thinking": {"type": "enabled", **budget}}, "required", "auto"),
+            (
+                "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                {"reasoning_effort": "high"},
+                "required",
+                "auto",
+            ),
+            # Nothing to relax: no forced call, no thinking, or an adaptive one.
+            (sonnet, {"reasoning_effort": "high"}, "none", "none"),
+            (sonnet, {"reasoning_effort": "high"}, {"type": "none"}, {"type": "none"}),
+            (sonnet, {}, "required", "required"),
+            (sonnet, {"reasoning_effort": "none"}, "required", "required"),
+            (
+                sonnet,
+                {"reasoning_effort": "high", "thinking": {"type": "disabled"}},
+                "required",
+                "required",
+            ),
+            (
+                "anthropic/claude-opus-4-6",
+                {"reasoning_effort": "high"},
+                "required",
+                "required",
+            ),
+        ):
+            with self.subTest(model=model, defaults=defaults, tool_choice=tool_choice):
+                lm = LanguageModel(model=model, supports_reasoning=True, **defaults)
+                built = await lm.build_request(
+                    _question(),
+                    tool_schemas=[{"type": "function", "function": {"name": "search"}}],
+                    tool_choice=tool_choice,
+                )
+                self.assertEqual(built["tool_choice"], sent)
+
     @patch("litellm.acompletion")
     async def test_build_request_keeps_another_providers_own_shape(self, mock_completion):
         mock_completion.return_value = {

@@ -696,6 +696,9 @@ class LanguageModel(Module):
     A provider-specific setting passed explicitly (e.g. `thinking={...}` or
     `extra_body`) is sent as is and wins over `reasoning_effort`.
 
+    Claude 4.5 and older refuse a forced tool call while they reason: a
+    `tool_choice` that forces one is then sent as `"auto"`.
+
     ```python
     import synalinks
 
@@ -1129,6 +1132,7 @@ class LanguageModel(Module):
             schema.get("properties") or {}
         )
         enable_thinking = None
+        thinking = kwargs.get("thinking")
         prefix = self.model.split("/", 1)[0]
         row = (
             litellm.model_cost.get(self.model)
@@ -1201,13 +1205,15 @@ class LanguageModel(Module):
                     try:
                         # Quiet: litellm logs "Dropping" for a level sent anyway below.
                         litellm_logger.disabled = True
-                        as_given = litellm.utils.get_optional_params(
+                        mapped = litellm.utils.get_optional_params(
                             model=name,
                             custom_llm_provider=provider,
                             reasoning_effort=reasoning_effort,
-                        ) != litellm.utils.get_optional_params(
+                        )
+                        as_given = mapped != litellm.utils.get_optional_params(
                             model=name, custom_llm_provider=provider
                         )
+                        thinking = thinking or mapped.get("thinking")
                     except Exception:
                         # litellm refuses the level itself (e.g. Gemini's "xhigh").
                         as_given = False
@@ -1228,6 +1234,12 @@ class LanguageModel(Module):
                     required = schema.get("required")
                     if isinstance(required, list) and "thinking" in required:
                         required.remove("thinking")
+        if "claude" in self.model and (thinking or {}).get("type") == "enabled":
+            # On a thinking budget (Claude 4.5 and older), a forced call is refused.
+            choice = kwargs.get("tool_choice")
+            kind = choice.get("type") if isinstance(choice, dict) else choice
+            if kind not in (None, "auto", "none"):
+                kwargs["tool_choice"] = "auto"
         if enable_thinking is not None and self.model.startswith("hosted_vllm"):
             # Chat templates without the variable ignore it.
             extra_body = dict(kwargs.get("extra_body") or {})

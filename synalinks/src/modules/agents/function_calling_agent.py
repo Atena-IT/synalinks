@@ -444,8 +444,9 @@ class FunctionCallingAgent(Module):
     call samples anew, and a model that still wants a tool then writes the
     call as text. With a `schema`, the answer is a call to a `final_answer`
     tool whose parameters are the schema (LangChain's `ToolStrategy`), with
-    `tool_choice="required"`; arguments that do not fit the schema go back to
-    the model as that call's error and the loop goes on.
+    `tool_choice="required"` (`"auto"` for a Claude that refuses it, see
+    `LanguageModel`); arguments that do not fit the schema go back to the
+    model as that call's error and the loop goes on.
 
     Args:
         schema (dict): The target JSON schema.
