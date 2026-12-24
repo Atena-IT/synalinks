@@ -367,7 +367,7 @@ requires-dist = [
     { name = "mirage-ai", extras = ["fuse"], specifier = ">=0.0.8,<0.1" },
     { name = "mlflow", specifier = ">=3.16.1" },
     { name = "namex" },
-    { name = "networkx", specifier = ">=3.0" },
+    { name = "networkx", specifier = ">=3.3" },
     { name = "numpy" },
     { name = "openai-codex-cli-bin", marker = "extra == 'codex'", specifier = ">=0.162.0" },
     { name = "optree" },
