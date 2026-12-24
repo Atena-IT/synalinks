@@ -2701,9 +2701,7 @@ class CommunityDetectionTest(testing.TestCase):
         self.assertEqual(result.knowledge_graphs, [])
 
     async def test_detect_communities_max_iterations_is_forwarded(self):
-        """``max_iterations=1`` should be accepted by Ladybug for both
-        Louvain and WCC: proves the kwarg fragment reaches the
-        procedure call without a binder exception."""
+        """``max_iterations=1`` is accepted for both Louvain and WCC."""
         adapter = self._adapter()
         await self._seed_two_clusters_plus_isolated(adapter)
         result = await adapter.detect_communities(algorithm="louvain", max_iterations=1)
@@ -2832,8 +2830,7 @@ class PageRankTest(testing.TestCase):
 
     async def test_pagerank_forwards_tolerance_and_normalize_initial(self):
         """Tight ``tolerance`` plus explicit ``normalize_initial``
-        should reach Ladybug without a binder error and still produce
-        a Hub-first ranking on the hub-and-spoke graph."""
+        still produce a Hub-first ranking on the hub-and-spoke graph."""
         adapter = self._adapter()
         await self._seed_hub_and_spokes(adapter)
         rows = await adapter.pagerank(
@@ -2843,14 +2840,31 @@ class PageRankTest(testing.TestCase):
         self.assertEqual(rows[0]["node"]["name"], "Hub")
 
     async def test_pagerank_low_max_iterations_still_succeeds(self):
-        """Even ``max_iterations=1`` should be accepted by Ladybug:
-        proves the kwarg fragment is forwarded correctly."""
+        """Even ``max_iterations=1`` returns every node."""
         adapter = self._adapter()
         await self._seed_hub_and_spokes(adapter)
         rows = await adapter.pagerank(max_iterations=1)
         # Doesn't matter who wins after a single iteration; the call
         # must succeed and return every node.
         self.assertEqual(len(rows), 4)
+
+    async def test_pagerank_keeps_the_ranks_reached_before_convergence(self):
+        """Stopped early, PageRank returns the ranks of its last iteration,
+        not of its first, and says so."""
+        adapter = self._adapter()
+        await self._seed_hub_and_spokes(adapter)
+
+        async def hub_rank(max_iterations):
+            rows = await adapter.pagerank(max_iterations=max_iterations, tolerance=1e-12)
+            self.assertAlmostEqual(sum(r["rank"] for r in rows), 1.0)
+            return rows[0]["rank"]
+
+        converged = await hub_rank(100)
+        with self.assertWarnsRegex(UserWarning, "did not converge within 1 "):
+            first = await hub_rank(1)
+        with self.assertWarnsRegex(UserWarning, "did not converge within 10 "):
+            tenth = await hub_rank(10)
+        self.assertLess(abs(tenth - converged), abs(first - converged) / 10)
 
 
 # ----------------------------------------------------------------------

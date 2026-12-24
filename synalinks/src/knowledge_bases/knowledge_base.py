@@ -1949,8 +1949,7 @@ class KnowledgeBase(SynalinksSaveable):
                 stops early when the L1 change between iterations
                 falls below this value. ``None`` defers to the
                 engine default.
-            normalize_initial: Whether to normalize the initial rank
-                vector. ``None`` defers to the engine default.
+            normalize_initial: No effect: ranks always sum to 1.
             k: Optional cap on returned rows.
             output_format: ``"json"`` (default) or ``"csv"``.
         """
