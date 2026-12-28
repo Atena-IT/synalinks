@@ -1,12 +1,29 @@
 # License Apache 2.0: (c) 2025-2026 Yoan Sallami (Synalinks Team)
 
 import asyncio
+import itertools
+import json
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
+import numpy as np
+
 from synalinks.src import testing
+from synalinks.src.backend import DataModel
+from synalinks.src.backend import JsonDataModel
+from synalinks.src.backend import SymbolicDataModel
+from synalinks.src.backend.config import disable_observability
+from synalinks.src.backend.config import enable_observability
 from synalinks.src.callbacks import monitor as monitor_module
 from synalinks.src.callbacks.monitor import Monitor
 from synalinks.src.callbacks.monitor import SynalinksProgramModel
+from synalinks.src.hooks import monitor as hooks_monitor
+from synalinks.src.metrics import Metric
+from synalinks.src.modules import Input
+from synalinks.src.modules import Module
+from synalinks.src.modules.language_models import LanguageModel
+from synalinks.src.programs import Program
+from synalinks.src.rewards.lm_as_judge import LMAsJudge
 from synalinks.src.version import __version__
 
 
@@ -274,19 +291,15 @@ class MonitorLifecycleTest(testing.TestCase):
         mlf.log_metrics.assert_not_called()
 
     def test_batch_end_without_begin_with_traces_recorded(self):
-        """Traces left by earlier calls must not break a test batch that ended
+        """Another program's traces must not be used by a test batch that ended
         without `on_test_batch_begin`: it has no traces of its own."""
-        import collections
-
         cb = self._patched_monitor(log_program_plot=False, log_program_model=False)
-        with (
-            patch.object(monitor_module, "mlflow") as mlf,
-            patch.object(
-                monitor_module.monitor_hook,
-                "_ROOT_TRACES",
-                collections.deque([(0, "tr-earlier")]),
-            ),
-        ):
+        program = _FakeProgram()
+        program._per_sample_rewards = [1.0]
+        cb.set_program(program)
+        hooks_monitor.start_batch_traces(_FakeProgram())
+        hooks_monitor._BATCH_TRACES.get()[1][0] = "tr-other"
+        with patch.object(monitor_module, "mlflow") as mlf:
             mlf.start_run.return_value = _FakeRun()
             cb.on_train_begin()
             cb.on_test_batch_end(0, logs={"loss": 0.5})
@@ -468,16 +481,15 @@ class MonitorAssessmentsTest(testing.TestCase):
         cb = self._monitor_with_run()
         with (
             patch.object(monitor_module, "mlflow") as mlf,
-            patch.object(monitor_module.monitor_hook, "root_trace_mark", return_value=7),
             patch.object(
                 monitor_module.monitor_hook,
-                "root_trace_ids_since",
-                return_value=["tr-a", "tr-b"],
-            ) as since,
+                "batch_traces",
+                return_value={1: "tr-b", 0: "tr-a"},
+            ) as traces,
         ):
             cb.on_test_batch_begin(0)
             cb.on_test_batch_end(0, logs={"reward": 0.5})
-        since.assert_called_once_with(7)
+        traces.assert_called_once_with(cb.program)
         calls = sorted(
             (c.kwargs["trace_id"], c.kwargs["value"], c.kwargs["name"])
             for c in mlf.log_feedback.call_args_list
@@ -486,12 +498,36 @@ class MonitorAssessmentsTest(testing.TestCase):
         metadata = mlf.log_feedback.call_args.kwargs["metadata"]
         self.assertEqual(metadata["mlflow.assessment.sourceRunId"], "run-1")
 
-    def test_count_mismatch_skips_assessments(self):
+    def test_a_sample_without_a_trace_is_reported_and_the_others_keep_theirs(self):
         cb = self._monitor_with_run()
+        cb.program._per_sample_rewards = [1.0, 0.0, 0.5]
         with (
             patch.object(monitor_module, "mlflow") as mlf,
             patch.object(
-                monitor_module.monitor_hook, "root_trace_ids_since", return_value=["tr-a"]
+                monitor_module.monitor_hook,
+                "batch_traces",
+                return_value={0: "tr-a", 2: "tr-c"},
+            ),
+            self.assertLogs(cb.logger, "WARNING") as logs,
+        ):
+            cb.on_test_batch_begin(0)
+            cb.on_test_batch_end(0, logs={"reward": 0.5})
+        calls = sorted(
+            (c.kwargs["trace_id"], c.kwargs["value"])
+            for c in mlf.log_feedback.call_args_list
+        )
+        self.assertEqual(calls, [("tr-a", 1.0), ("tr-c", 0.5)])
+        self.assertIn("Failed to log assessment of sample 1", logs.output[0])
+
+    def test_rewards_that_are_not_one_per_sample_are_skipped(self):
+        cb = self._monitor_with_run()
+        cb.program._per_sample_targets = [None]
+        with (
+            patch.object(monitor_module, "mlflow") as mlf,
+            patch.object(
+                monitor_module.monitor_hook,
+                "batch_traces",
+                return_value={0: "tr-a"},
             ),
         ):
             cb.on_test_batch_begin(0)
@@ -504,8 +540,8 @@ class MonitorAssessmentsTest(testing.TestCase):
             patch.object(monitor_module, "mlflow") as mlf,
             patch.object(
                 monitor_module.monitor_hook,
-                "root_trace_ids_since",
-                return_value=["tr-a", "tr-b"],
+                "batch_traces",
+                return_value={0: "tr-a", 1: "tr-b"},
             ),
         ):
             cb.on_test_batch_begin(0)
@@ -868,7 +904,7 @@ class MonitorModelLoggingTest(testing.TestCase):
         with (
             patch.object(monitor_module, "mlflow") as mlf,
             patch.object(
-                monitor_module.monitor_hook, "root_trace_ids_since", return_value=["tr-a"]
+                monitor_module.monitor_hook, "batch_traces", return_value={0: "tr-a"}
             ),
         ):
             cb.on_test_batch_begin(0)
@@ -1124,3 +1160,207 @@ class MonitorPromptRegistryTest(testing.TestCase):
         self.assertEqual(list(cb._snapshot_prompts()), ["my_prog.gen_1"])
         program.name = None
         self.assertEqual(list(cb._snapshot_prompts()), ["program.gen_1"])
+
+
+class _Query(DataModel):
+    query: str
+
+
+class _Answer(DataModel):
+    answer: str
+
+
+class _Echo(Module):
+    """Answers with the query. "slow" queries finish last, "lost" ones not at all."""
+
+    async def call(self, inputs, training=False):
+        if inputs is None:
+            return None
+        query = inputs.get("query")
+        await asyncio.sleep(0.05 if "slow" in query else 0.01)
+        if "lost" in query:
+            return None
+        return JsonDataModel(json={"answer": query}, schema=_Answer.get_schema())
+
+    async def compute_output_spec(self, inputs, training=False):
+        return SymbolicDataModel(schema=_Answer.get_schema())
+
+
+class _EchoProgram(Program):
+    """A subclassed program: unbuilt until it has run once."""
+
+    def __init__(self):
+        super().__init__()
+        self.echo = _Echo()
+
+    async def call(self, inputs, training=False):
+        return await self.echo(inputs)
+
+
+async def _zgood(y_true, y_pred):
+    return float(y_pred is not None and "zgood" in y_pred.get("answer"))
+
+
+class _SlowMetric(Metric):
+    """Gives the other evaluation a turn between the rewards and the batch's end."""
+
+    async def update_state(self, y_true, y_pred):
+        await asyncio.sleep(0.05)
+
+    def result(self):
+        return 0.0
+
+
+async def _judge_completion(*args, **kwargs):
+    score = 1.0 if "zgood" in str(kwargs["messages"]) else 0.0
+    content = json.dumps({"thinking": "ok", "reward": score})
+    return {"choices": [{"message": {"content": content}}]}
+
+
+class MonitorAssessmentTracesTest(testing.TestCase):
+    """Each sample's reward lands on the trace of the program's own run on it."""
+
+    def setUp(self):
+        super().setUp()
+        self.queries = {}  # trace id of a program run -> the query it ran on
+        self.feedback = {}  # trace id -> rewards logged on it
+        self.expected = {}  # trace id -> expected outputs logged on it
+        spans = itertools.count()
+
+        def start_span(**kwargs):
+            span = MagicMock()
+            span.trace_id = f"tr-{next(spans)}"
+            program = kwargs["name"].split(":")[0] in ("Functional", "_EchoProgram")
+
+            def set_inputs(inputs):
+                data = inputs["data"][0]
+                if program and "query" in data:
+                    self.queries[span.trace_id] = data["query"]
+
+            span.set_inputs = set_inputs
+            return span
+
+        def log_feedback(*, trace_id, value, **_):
+            self.feedback.setdefault(trace_id, []).append(value)
+
+        def log_expectation(*, trace_id, value, **_):
+            self.expected.setdefault(trace_id, []).append(value["answer"])
+
+        tracing = self._start_patch(hooks_monitor, "mlflow")
+        tracing.start_span_no_context.side_effect = start_span
+        tracking = self._start_patch(monitor_module, "mlflow")
+        tracking.start_run.return_value = _FakeRun()
+        tracking.log_feedback.side_effect = log_feedback
+        tracking.log_expectation.side_effect = log_expectation
+        enable_observability()
+        self.addCleanup(disable_observability)
+
+    def _start_patch(self, target, name):
+        patcher = patch.object(target, name)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def _judge(self):
+        return LMAsJudge(language_model=LanguageModel(model="ollama/mistral"))
+
+    async def _program(self, reward, metrics=None):
+        inputs = Input(data_model=_Query)
+        outputs = await _Echo()(inputs)
+        program = Program(inputs=inputs, outputs=outputs)
+        program.compile(reward=reward, metrics=metrics)
+        return program
+
+    async def _evaluate(self, program, queries, batch_size=2):
+        x = np.array([_Query(query=q) for q in queries], dtype="object")
+        y = np.array([_Answer(answer=f"for {q}") for q in queries], dtype="object")
+        await program.evaluate(
+            x=x,
+            y=y,
+            batch_size=batch_size,
+            verbose=0,
+            callbacks=[Monitor(log_program_plot=False, log_program_model=False)],
+        )
+
+    def assertOnOwnTraces(self, queries):
+        """One reward and one expected output per query, both on its own trace."""
+        self.assertEqual(set(self.feedback) - set(self.queries), set())
+        rewards = sorted((self.queries[t], v) for t, v in self.feedback.items())
+        self.assertEqual(rewards, sorted((q, [float("zgood" in q)]) for q in queries))
+        expected = sorted((self.queries[t], v) for t, v in self.expected.items())
+        self.assertEqual(expected, sorted((q, [f"for {q}"]) for q in queries))
+
+    @patch("litellm.acompletion", new=_judge_completion)
+    async def test_judge_as_the_reward(self):
+        queries = ["slow zgood 0", "bad 1", "slow bad 2", "zgood 3"]
+        await self._evaluate(await self._program(self._judge()), queries)
+        self.assertOnOwnTraces(queries)
+
+    async def test_the_default_monitor_without_callbacks(self):
+        queries = ["slow zgood 0", "bad 1", "slow bad 2", "zgood 3"]
+        program = await self._program(_zgood)
+        x = np.array([_Query(query=q) for q in queries], dtype="object")
+        y = np.array([_Answer(answer=f"for {q}") for q in queries], dtype="object")
+        await program.evaluate(x=x, y=y, batch_size=2, verbose=0)
+        self.assertOnOwnTraces(queries)
+
+    async def test_a_monitor_passed_on_its_own(self):
+        queries = ["slow zgood 0", "bad 1", "slow bad 2", "zgood 3"]
+        program = await self._program(_zgood)
+        x = np.array([_Query(query=q) for q in queries], dtype="object")
+        y = np.array([_Answer(answer=f"for {q}") for q in queries], dtype="object")
+        monitor = Monitor(log_program_plot=False, log_program_model=False)
+        await program.evaluate(x=x, y=y, batch_size=2, verbose=0, callbacks=monitor)
+        self.assertOnOwnTraces(queries)
+
+    async def test_two_evaluations_at_once(self):
+        first = ["slow zgood a0", "bad a1", "zgood a2", "bad a3"]
+        second = ["zgood b0", "slow bad b1", "bad b2", "zgood b3"]
+        await asyncio.gather(
+            self._evaluate(await self._program(_zgood), first),
+            self._evaluate(await self._program(_zgood), second),
+        )
+        self.assertOnOwnTraces(first + second)
+
+    async def test_the_same_program_evaluated_twice_at_once(self):
+        program = await self._program(_zgood, metrics=[_SlowMetric()])
+        first = ["zgood a0", "zgood a1"]
+        second = ["slow bad b0", "slow bad b1"]
+        await asyncio.gather(
+            self._evaluate(program, first), self._evaluate(program, second)
+        )
+        self.assertOnOwnTraces(first + second)
+
+    @patch("litellm.acompletion", new=_judge_completion)
+    async def test_judge_inside_overlapping_evaluations(self):
+        first = ["slow zgood a0", "bad a1", "zgood a2", "bad a3"]
+        second = ["zgood b0", "slow bad b1", "bad b2", "zgood b3"]
+        await asyncio.gather(
+            self._evaluate(await self._program(self._judge()), first),
+            self._evaluate(await self._program(self._judge()), second),
+        )
+        self.assertOnOwnTraces(first + second)
+
+    async def test_a_sample_that_fails_keeps_the_others_in_place(self):
+        queries = ["zgood 0", "zgood lost 1", "slow zgood 2", "bad 3"]
+        await self._evaluate(await self._program(_zgood), queries, batch_size=4)
+        rewards = {self.queries[t]: v for t, v in self.feedback.items()}
+        self.assertEqual(
+            rewards,
+            {
+                "zgood 0": [1.0],
+                "zgood lost 1": [0.0],
+                "slow zgood 2": [1.0],
+                "bad 3": [0.0],
+            },
+        )
+
+    @patch("litellm.acompletion", new=_judge_completion)
+    async def test_no_reward_on_a_judges_trace_after_the_build_pass(self):
+        # An unbuilt program's first batch is predicted by the build pass, before
+        # the batch starts: the only traces made during it are the judge's.
+        program = _EchoProgram()
+        program.compile(reward=self._judge())
+        await self._evaluate(program, ["zgood 0", "bad 1", "zgood 2", "bad 3"])
+        self.assertEqual(set(self.feedback) - set(self.queries), set())
+        rewards = sorted((self.queries[t], v) for t, v in self.feedback.items())
+        self.assertEqual(rewards, [("bad 3", [0.0]), ("zgood 2", [1.0])])
