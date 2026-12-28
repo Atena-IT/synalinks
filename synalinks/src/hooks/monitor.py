@@ -1,9 +1,7 @@
 # License Apache 2.0: (c) 2025-2026 Yoan Sallami (Synalinks Team)
 
 import asyncio
-import collections
 import contextvars
-import itertools
 import json
 import logging
 import time
@@ -20,6 +18,7 @@ from synalinks.src import tree
 from synalinks.src.api_export import synalinks_export
 from synalinks.src.backend import DataModel
 from synalinks.src.backend import any_symbolic_data_models
+from synalinks.src.backend.common.op_scope import SAMPLE_INDEX
 from synalinks.src.backend.common.op_scope import current_op_scope
 from synalinks.src.backend.config import mlflow_experiment_name
 from synalinks.src.backend.config import mlflow_tracking_uri
@@ -92,26 +91,29 @@ _GLOBAL_SPANS_REGISTRY: Dict[str, Any] = {}
 # by call id, until its span ends.
 _CALL_OUTPUTS: Dict[str, Any] = {}
 
-# Root (non-symbolic) traces in call order: (sequence number, trace id).
-_ROOT_TRACES = collections.deque(maxlen=100_000)
-_ROOT_TRACE_SEQ = itertools.count()
+# The batch being evaluated in this context: (program, {sample index: trace id}).
+# Context-local, so evaluations running at the same time do not see each other's.
+_BATCH_TRACES = contextvars.ContextVar("synalinks_batch_traces", default=None)
 
 
-def root_trace_mark():
-    """Returns a mark to pass to `root_trace_ids_since()` later."""
-    return next(_ROOT_TRACE_SEQ)
-
-
-def root_trace_ids_since(mark):
-    """Returns the ids of the root traces (top-level, non-symbolic module
-    calls) started since `mark`, in call order.
-
-    The order is the order in which the calls began, which is the order of
-    the inputs when a batch is run through `asyncio.gather` (the trainer's
-    `predict_on_batch`). `callbacks.Monitor` uses this to attach each
-    sample's reward to its trace.
+def start_batch_traces(program):
+    """Collects, in this context, the trace of each sample `program` runs from
+    now on. `callbacks.Monitor` uses it to attach each sample's reward to its
+    trace.
     """
-    return [tid for seq, tid in sorted(_ROOT_TRACES) if seq > mark]
+    _BATCH_TRACES.set((program, {}))
+
+
+def batch_traces(program):
+    """Returns `{sample index: trace id}` of the samples `program` ran since
+    `start_batch_traces(program)`.
+
+    Only the program's own top-level runs of a `predict_on_batch` sample
+    count, not the calls of a judge or of anything else traced meanwhile. A
+    sample run twice keeps its last trace.
+    """
+    batch = _BATCH_TRACES.get()
+    return batch[1] if batch and batch[0] is program else {}
 
 
 # ContextVar (not a global) so concurrent async requests each see their own value
@@ -368,7 +370,7 @@ class Monitor(Hook):
         span_type,
         metadata=None,
         tags=None,
-        root_seq=None,
+        sample=None,
         chat_messages=None,
         chat_tools=None,
     ):
@@ -398,8 +400,9 @@ class Monitor(Hook):
         # hook instance would expose mlflow's internal `_thread.lock` state
         # through the tracker graph (see comment on `_LOGGER` above).
         _GLOBAL_SPANS_REGISTRY[call_id] = span
-        if root_seq is not None:
-            _ROOT_TRACES.append((root_seq, span.trace_id))
+        if sample is not None:
+            traces, index = sample
+            traces[index] = span.trace_id
 
         attributes = {
             "synalinks.call_id": call_id,
@@ -514,11 +517,12 @@ class Monitor(Hook):
         # Read the ContextVar in the caller's context, not inside the coroutine
         trace_ctx = current_trace_context() or {}
         tags = dict(trace_ctx.get("tags") or {})
-        # Sequence taken synchronously here so it follows the call order, not
-        # the completion order of the threaded span creation.
-        root_seq = None
+        # Set for the evaluated program's own run of a sample: (traces, index).
+        sample = None
         if parent_call_id is None and not is_symbolic:
-            root_seq = next(_ROOT_TRACE_SEQ)
+            batch, index = _BATCH_TRACES.get(), SAMPLE_INDEX.get()
+            if batch and batch[0] is self.module and index is not None:
+                sample = (batch[1], index)
             # Trace-level tags of the root span: which program ran, in which
             # phase (inference, reward or optimizer), so traces can be filtered.
             tags.setdefault("synalinks.program", self.module.name or "")
@@ -565,7 +569,7 @@ class Monitor(Hook):
                 span_type=span_type,
                 metadata=trace_ctx.get("metadata"),
                 tags=tags or None,
-                root_seq=root_seq,
+                sample=sample,
                 chat_messages=chat_messages,
                 chat_tools=chat_tools,
             )
