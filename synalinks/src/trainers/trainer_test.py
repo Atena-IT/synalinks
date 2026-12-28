@@ -17,6 +17,7 @@ from synalinks.src import rewards
 from synalinks.src import testing
 from synalinks.src.backend import DataModel
 from synalinks.src.backend import JsonDataModel
+from synalinks.src.backend import SymbolicDataModel
 from synalinks.src.modules.language_models import LanguageModel
 from synalinks.src.testing.test_utils import AnswerWithRationale
 from synalinks.src.testing.test_utils import Query
@@ -1041,3 +1042,46 @@ class TestOptimizerEpochEndMetrics(testing.TestCase):
             )
         self.assertEqual(history.history["optimizer_embedding_tokens"], [7.0, 7.0])
         self.assertEqual(embedding_model.optimizer_cumulated_tokens, 14)
+
+
+class _Echo(modules.Module):
+    """Answers with the query."""
+
+    async def call(self, inputs, training=False):
+        if inputs is None:
+            return None
+        return JsonDataModel(
+            json={"query": inputs.get("query")}, schema=Query.get_schema()
+        )
+
+    async def compute_output_spec(self, inputs, training=False):
+        return SymbolicDataModel(schema=Query.get_schema())
+
+
+async def _same_query(y_true, y_pred):
+    return float(y_true.get("query") == y_pred.get("query"))
+
+
+class PerSampleRewardsTest(testing.TestCase):
+    async def test_compute_metrics_reads_the_rewards_of_its_batch(self):
+        inputs = modules.Input(data_model=Query)
+        outputs = await _Echo()(inputs)
+        program = programs.Program(inputs=inputs, outputs=outputs)
+        program.compile(reward=_same_query)
+        seen = []
+        inner = program.compute_metrics
+
+        async def compute_metrics(x, y, y_pred):
+            query = x[0].get_json()["query"]
+            target = program._per_sample_targets
+            seen.append((query, program._per_sample_rewards, target))
+            return await inner(x, y, y_pred)
+
+        program.compute_metrics = compute_metrics
+        x = np.array([Query(query=q) for q in "abcd"], dtype="object")
+        y = np.array([Query(query=q) for q in "axyd"], dtype="object")
+
+        await program.evaluate(x=x, y=y, batch_size=1, verbose=0)
+
+        expected = [("a", 1.0, "a"), ("b", 0.0, "x"), ("c", 0.0, "y"), ("d", 1.0, "d")]
+        self.assertEqual(seen, [(q, [r], [{"query": t}]) for q, r, t in expected])
