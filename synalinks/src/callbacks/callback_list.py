@@ -104,6 +104,11 @@ class CallbackList(Callback):
             self._monitor = Monitor()
             self.callbacks.append(self._monitor)
 
+        if self._monitor is not None:
+            # A `Monitor`'s batch end reads the batch just scored, in the caller's
+            # context: it cannot run on a thread behind the next one.
+            self._async_test = False
+
         self.set_program(program)
         self.set_params(params)
 

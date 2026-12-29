@@ -1175,8 +1175,11 @@ class Trainer:
             y_pred=y_pred,
             training=False,
         )
-        # Per-sample rewards of the last test batch, read by callbacks
-        # (e.g. `callbacks.Monitor` logs them as per-trace assessments).
+        await self._reward_tracker.update_state(rewards)
+
+        # Per-sample rewards of the last test batch, read inside `compute_metrics`
+        # by whatever wraps it, and after it by callbacks (e.g. `callbacks.Monitor`
+        # logs them as per-trace assessments).
         self._per_sample_rewards = list(rewards)
         self._per_sample_targets = (
             [
@@ -1186,9 +1189,12 @@ class Trainer:
             if y is not None
             else None
         )
-        await self._reward_tracker.update_state(rewards)
+        per_sample = self._per_sample_rewards, self._per_sample_targets
 
         metrics = await self.compute_metrics(x, y, y_pred)
+
+        # Again: another evaluation of this program may have replaced them meanwhile.
+        self._per_sample_rewards, self._per_sample_targets = per_sample
 
         if return_dict:
             return metrics

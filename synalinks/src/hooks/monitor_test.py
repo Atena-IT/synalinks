@@ -1,5 +1,6 @@
 # License Apache 2.0: (c) 2025-2026 Yoan Sallami (Synalinks Team)
 
+import asyncio
 import os
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -14,17 +15,18 @@ from synalinks.src.backend import ChatRole
 from synalinks.src.backend import DataModel
 from synalinks.src.backend import EmbeddingRequest
 from synalinks.src.backend import Field
+from synalinks.src.backend.common.op_scope import SAMPLE_INDEX
 from synalinks.src.hooks import monitor as monitor_module
 from synalinks.src.hooks.monitor import _GLOBAL_SPANS_REGISTRY
 from synalinks.src.hooks.monitor import MLFLOW_TRACE_SESSION_KEY
 from synalinks.src.hooks.monitor import MLFLOW_TRACE_USER_KEY
 from synalinks.src.hooks.monitor import Monitor
+from synalinks.src.hooks.monitor import batch_traces
 from synalinks.src.hooks.monitor import call_span
 from synalinks.src.hooks.monitor import current_trace_context
 from synalinks.src.hooks.monitor import experiment_id_of
-from synalinks.src.hooks.monitor import root_trace_ids_since
-from synalinks.src.hooks.monitor import root_trace_mark
 from synalinks.src.hooks.monitor import set_call_output
+from synalinks.src.hooks.monitor import start_batch_traces
 from synalinks.src.hooks.monitor import trace_context
 from synalinks.src.modules import Input
 from synalinks.src.modules.decision_models import DecisionModel
@@ -375,10 +377,12 @@ class TraceContextTest(testing.TestCase):
         self.assertEqual(list(users), ["a", "b"])
 
 
-class RootTraceRegistryTest(testing.TestCase):
+class BatchTracesTest(testing.TestCase):
     @patch("synalinks.src.hooks.monitor.mlflow")
     @patch("litellm.acompletion")
-    async def test_root_traces_recorded_in_call_order(self, mock_completion, mock_mlflow):
+    async def test_traces_are_those_of_the_program_on_each_sample(
+        self, mock_completion, mock_mlflow
+    ):
         mock_completion.return_value = {"choices": [{"message": {"content": "Hi"}}]}
         spans = []
 
@@ -394,22 +398,33 @@ class RootTraceRegistryTest(testing.TestCase):
             return span
 
         mock_mlflow.start_span_no_context.side_effect = make_span
-        monitor = MonitorEndToEndTest._make_monitor(self)
-        lm = LanguageModel(model="ollama/mistral", hooks=[monitor])
+        program = LanguageModel(
+            model="ollama/mistral",
+            hooks=[MonitorEndToEndTest._make_monitor(self)],
+        )
+        judge = LanguageModel(
+            model="ollama/mistral",
+            hooks=[MonitorEndToEndTest._make_monitor(self)],
+        )
         messages = ChatMessages(
             messages=[ChatMessage(role=ChatRole.USER, content="Hello")]
         )
 
-        before = root_trace_mark()
-        await lm(messages)
-        mark = root_trace_mark()
-        import asyncio
+        async def sample(module, index):
+            SAMPLE_INDEX.set(index)
+            await module(messages)
 
-        await asyncio.gather(lm(messages), lm(messages), lm(messages))
+        await program(messages)  # tr-0: before the batch
+        start_batch_traces(program)
+        await asyncio.gather(sample(program, 1), sample(program, 0))  # tr-1, tr-2
+        await asyncio.gather(sample(judge, 0))  # tr-3: not the program's
+        await program(messages)  # tr-4: not a sample's run
 
-        self.assertEqual(root_trace_ids_since(mark), ["tr-1", "tr-2", "tr-3"])
-        self.assertEqual(len(root_trace_ids_since(before)), 4)
-        self.assertEqual(root_trace_ids_since(root_trace_mark()), [])
+        self.assertEqual(batch_traces(program), {1: "tr-1", 0: "tr-2"})
+        self.assertEqual(batch_traces(judge), {})
+
+        await asyncio.gather(sample(program, 1))  # tr-5: run again
+        self.assertEqual(batch_traces(program), {1: "tr-5", 0: "tr-2"})
 
 
 class _RecordingSpan:

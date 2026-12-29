@@ -373,7 +373,6 @@ class Monitor(Callback):
 
         self._run = None
         self._experiment_id = None
-        self._trace_mark = None
         self._steps = {"train": 0, "val": 0, "test": 0}
         self._epoch = 0
         # Track if we're inside fit() to avoid ending run during validation
@@ -1059,7 +1058,7 @@ class Monitor(Callback):
 
     def on_test_batch_begin(self, batch, logs=None):
         """Called at the beginning of a test batch."""
-        self._trace_mark = monitor_hook.root_trace_mark()
+        monitor_hook.start_batch_traces(self.program)
 
     def on_test_batch_end(self, batch, logs=None):
         """Called at the end of a test batch."""
@@ -1078,23 +1077,32 @@ class Monitor(Callback):
         """Log the per-sample rewards of the batch just evaluated as `reward`
         feedback assessments on the samples' traces.
 
-        Sample i is matched with the i-th root trace started since
-        `on_test_batch_begin`; when the counts differ (tracing disabled, or
-        the batch's predictions came from the auto-build pass that ran before
-        the run started) nothing is logged.
+        Sample i's reward goes on the trace of the program's own run on sample
+        i (`batch_traces`), whatever else was traced meanwhile. A sample with
+        no trace is reported. A batch with none (tracing disabled, or its
+        predictions came from the auto-build pass that ran before the batch
+        started) logs nothing.
         """
-        # A batch that never began has no traces of its own.
-        if self._run is None or self.program is None or self._trace_mark is None:
+        if self._run is None or self.program is None:
             return
         rewards = getattr(self.program, "_per_sample_rewards", None)
-        trace_ids = monitor_hook.root_trace_ids_since(self._trace_mark)
-        if not rewards or len(rewards) != len(trace_ids):
+        targets = getattr(self.program, "_per_sample_targets", None)
+        traces = monitor_hook.batch_traces(self.program)
+        # One reward per sample, or which is whose cannot be told.
+        if not rewards or not traces or (targets and len(targets) != len(rewards)):
             self.logger.debug(
                 "Skipping assessments: %s rewards for %s traces",
                 None if rewards is None else len(rewards),
-                len(trace_ids),
+                len(traces),
             )
             return
+        targets = targets or [None] * len(rewards)
+        for index in range(len(rewards)):
+            if index not in traces:
+                self.logger.warning(
+                    f"Failed to log assessment of sample {index} of the batch: "
+                    "it has no trace"
+                )
 
         reward_fn = getattr(self.program, "_compile_reward", None)
         reward_fn = getattr(reward_fn, "_user_reward", reward_fn)
@@ -1104,9 +1112,6 @@ class Monitor(Callback):
             source_id=source_id,
         )
         run_id = self._run.info.run_id
-        targets = getattr(self.program, "_per_sample_targets", None)
-        if not targets or len(targets) != len(trace_ids):
-            targets = [None] * len(trace_ids)
         expectation_source = mlflow.entities.AssessmentSource(
             source_type=mlflow.entities.AssessmentSourceType.HUMAN,
             source_id="dataset",
@@ -1134,8 +1139,9 @@ class Monitor(Callback):
 
         await asyncio.gather(
             *(
-                asyncio.to_thread(log_one, trace_id, value, target)
-                for trace_id, value, target in zip(trace_ids, rewards, targets)
+                asyncio.to_thread(log_one, traces[index], value, target)
+                for index, (value, target) in enumerate(zip(rewards, targets))
+                if index in traces
             )
         )
 
