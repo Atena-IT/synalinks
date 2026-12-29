@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import time
 
 import jsonschema
 
@@ -15,7 +14,6 @@ from synalinks.src.backend import JsonDataModel
 from synalinks.src.backend import SymbolicDataModel
 from synalinks.src.backend import is_chat_messages
 from synalinks.src.backend.common.op_scope import current_op_scope
-from synalinks.src.backend.common.op_scope import current_trajectory_start
 from synalinks.src.backend.common.op_scope import trajectory_scope
 from synalinks.src.modules.agents.utils.agents_utils import call_tool
 from synalinks.src.modules.agents.utils.agents_utils import check_public_tool_name
@@ -526,10 +524,10 @@ class FunctionCallingAgent(Module):
             tool named ``read_skill`` (from a subclass or the `tools`
             argument) takes precedence over the built-in. Each path must
             point to an existing directory (Default to None).
-        streaming (bool): Optional. If true, stream the final answer. Only takes
-            effect when no `data_model`/`schema` is provided. When streaming,
-            the agent returns a `StreamingIterator` instead of a wrapped
-            trajectory; the caller iterates it to consume the final response.
+        streaming (bool): Optional. If true, every step streams and its time to
+            first token is recorded. Without a `data_model`/`schema`, a call
+            outside `predict`, `evaluate` and `fit` returns a `StreamingIterator`
+            instead of a wrapped trajectory, for the caller to iterate.
             The step that answers is read whole before it is handed over (a
             model may write a few words, then call a tool, in one reply), so
             the stream starts once it is written. (Default to False).
@@ -653,9 +651,6 @@ class FunctionCallingAgent(Module):
         self.autonomous = autonomous
         self.return_inputs_with_trajectory = return_inputs_with_trajectory
         self.max_iterations = max_iterations
-        # Streaming is only meaningful for the final answer (no schema).
-        if self.schema and streaming:
-            streaming = False
         self.streaming = streaming
 
         # Native function-calling: the LM picks tools and emits a
@@ -677,6 +672,7 @@ class FunctionCallingAgent(Module):
             use_outputs_schema=self.use_outputs_schema,
             reasoning_effort=self.reasoning_effort,
             language_model=self.language_model,
+            streaming=self.streaming,
             name="tool_calls_generator_" + self.name,
         )
 
@@ -751,22 +747,27 @@ class FunctionCallingAgent(Module):
         # is set-once, so a nested sub-agent inherits this (outermost) agent's
         # start. The streamed final answer's TTFT is then measured from this
         # point -- including every tool-calling round below.
-        with trajectory_scope():
+        with trajectory_scope() as outermost:
             trajectory, ctx = await self._begin_call(inputs, training, **kwargs)
             try:
                 agent_messages = trajectory.get("messages")
 
                 if self.autonomous:
-                    return await self._run_loop(
+                    result = await self._run_loop(
                         trajectory,
                         agent_messages,
                         ctx,
                         training,
                         max_steps=self.max_iterations,
                     )
-                return await self._run_interactive(
-                    trajectory, agent_messages, ctx, training
-                )
+                else:
+                    result = await self._run_interactive(
+                        trajectory, agent_messages, ctx, training
+                    )
+                # The call that gave the answer, if timed, times the trajectory.
+                if outermost and ctx.get("answered") and outermost["record_ttft"]:
+                    outermost["record_ttft"]()
+                return result
             finally:
                 await self._end_call(ctx)
 
@@ -879,33 +880,27 @@ class FunctionCallingAgent(Module):
 
         Returns the assistant message (a `JsonDataModel`, with `tool_calls`
         when it calls tools), or None. With a schema, the output tool goes
-        along and a call is required (see the class docstring). A streaming
-        agent's answer comes back as a `StreamingIterator` over it, timed from
-        the step's start: the step is read whole first, since a model may write
-        a few words and then call a tool in the same reply.
+        along and a call is required (see the class docstring). Called
+        interactively, a streaming agent's answer comes back as a
+        `StreamingIterator` over it: the step is read whole first, since a model
+        may write a few words and then call a tool in the same reply.
         """
         kwargs = {}
         output_tools = self._output_tool_schemas()
         if output_tools:
             kwargs.update(tool_schemas=output_tools, tool_choice="required")
-        start = time.perf_counter()
         step = await self.tool_calls_generator(
             trajectory, tools=self._native_tools(ctx), **kwargs
         )
-        if not (self.streaming and self._is_answer(step)):
-            return step
-        answer = StreamingIterator(
-            _cached_message_to_chunks(step.get_json()),
-            language_model=self.language_model,
-            op_scope=current_op_scope(),
-            request_start=start,
-            trajectory_start=current_trajectory_start(),
-        )
-        if current_op_scope() is None and not training:
-            return answer
-        # In a batched loop or training the prediction must be concrete to be
-        # scored: drained (its timing recorded), as the generators do.
-        return await answer.aconsume(name=step.name)
+        if (
+            self.streaming
+            and current_op_scope() is None
+            and not training
+            and not isinstance(step, StreamingIterator)  # Without tools, one already.
+            and self._is_answer(step)
+        ):
+            return StreamingIterator(_cached_message_to_chunks(step.get_json()))
+        return step
 
     def _is_answer(self, step):
         """Whether a step's reply is the answer (hook): text without tool
@@ -973,6 +968,7 @@ class FunctionCallingAgent(Module):
     async def _finish(self, trajectory, agent_messages, ctx, training):
         """Compute and wrap the final answer after the loop (hook seam)."""
         final_result = await self._final_result(trajectory, ctx, training)
+        ctx["answered"] = True
         if self.schema:
             # With schema: return the structured data model
             if self.return_inputs_with_trajectory:
@@ -1071,6 +1067,7 @@ class FunctionCallingAgent(Module):
         tool_calls = await self._step(trajectory, ctx, training)
         if isinstance(tool_calls, StreamingIterator):
             # The answer, being streamed.
+            ctx["answered"] = True
             return tool_calls
 
         answer = None
@@ -1111,6 +1108,7 @@ class FunctionCallingAgent(Module):
             final_result = answer
             if final_result is None:
                 final_result = await self.final_generator(trajectory)
+            ctx["answered"] = True
             # Interactive streaming hands the lazy iterator back; in a batched
             # loop the answer was already drained to a concrete result, so fall
             # through to the normal wrapping below.

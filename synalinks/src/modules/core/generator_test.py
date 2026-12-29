@@ -19,6 +19,7 @@ from synalinks.src.modules import default_chat_instructions
 from synalinks.src.modules.language_models import LanguageModel
 from synalinks.src.modules.language_models.language_model import StreamingIterator
 from synalinks.src.programs import Program
+from synalinks.src.testing.test_utils import as_stream
 
 
 class GeneratorModuleTest(testing.TestCase):
@@ -798,7 +799,9 @@ class GeneratorModuleTest(testing.TestCase):
         # Batched loop (op_scope("inference"), as predict/evaluate run): the
         # stream is drained into a concrete assistant ChatMessage so it can be
         # scored, and the inference-phase streaming counters are recorded.
-        mock_completion.return_value = _chunks()
+        mock_completion.return_value = as_stream(
+            {"choices": [{"message": {"content": "Hello world"}}]}
+        )
         with op_scope("inference"):
             result = await generator(Query(query="hi"))
         self.assertNotIsInstance(result, StreamingIterator)
@@ -840,7 +843,9 @@ class GeneratorModuleTest(testing.TestCase):
 
         # The optimizer phase streams and drains too, so its time-to-first-token
         # is measured -- the streamed call is attributed to that phase.
-        mock_completion.return_value = _chunks()
+        mock_completion.return_value = as_stream(
+            {"choices": [{"message": {"content": "Hello"}}]}
+        )
         with op_scope("optimizer"):
             result = await generator(Query(query="hi"), training=True)
         self.assertNotIsInstance(result, StreamingIterator)
