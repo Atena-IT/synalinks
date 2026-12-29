@@ -534,6 +534,47 @@ class MonitorAssessmentsTest(testing.TestCase):
             cb.on_test_batch_end(0, logs={"reward": 0.5})
         mlf.log_feedback.assert_not_called()
 
+    def _log_batch(self, cb, feedback):
+        """Log a batch of two rewards, `feedback` standing for the MLflow call."""
+        with (
+            patch.object(monitor_module, "mlflow") as mlf,
+            patch.object(
+                monitor_module.monitor_hook,
+                "batch_traces",
+                return_value={0: "tr-a", 1: "tr-b"},
+            ),
+        ):
+            mlf.log_feedback.side_effect = feedback
+            cb.on_test_batch_begin(0)
+            cb.on_test_batch_end(0, logs={"reward": 0.5})
+        return sorted(c.kwargs["trace_id"] for c in mlf.log_feedback.call_args_list)
+
+    def test_a_reward_is_sent_again_when_the_connection_drops(self):
+        dropped = []
+
+        def feedback(*, trace_id, **_):
+            if trace_id == "tr-a" and not dropped:
+                dropped.append(trace_id)
+                try:
+                    raise ConnectionResetError(104, "Connection reset by peer")
+                except ConnectionResetError:
+                    # As MLflow does: its own exception, raised while handling this one.
+                    raise RuntimeError("API request failed with exception")
+
+        with self.assertNoLogs(monitor_module.__name__, "WARNING"):
+            sent = self._log_batch(self._monitor_with_run(), feedback)
+        self.assertEqual(sent, ["tr-a", "tr-a", "tr-b"])
+
+    def test_a_reward_the_server_refuses_is_not_sent_again(self):
+        def feedback(**_):
+            raise RuntimeError("404: trace not found")
+
+        cb = self._monitor_with_run()
+        with self.assertLogs(cb.logger, "WARNING") as logs:
+            sent = self._log_batch(cb, feedback)
+        self.assertEqual(sent, ["tr-a", "tr-b"])
+        self.assertEqual(len(logs.output), 2)
+
     def test_log_assessments_false_disables(self):
         cb = self._monitor_with_run(log_assessments=False)
         with (
