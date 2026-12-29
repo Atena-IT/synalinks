@@ -1,5 +1,6 @@
 # License Apache 2.0: (c) 2025-2026 Yoan Sallami (Synalinks Team)
 
+import asyncio
 import contextvars
 
 import numpy as np
@@ -351,6 +352,91 @@ def named_product(*args, **kwargs):
         tests = new_tests
 
     return tests
+
+
+def as_stream(response, delay=0.0):
+    """A whole reply as `litellm.acompletion(stream=True)` delivers it.
+
+    Args:
+        response (dict | ModelResponse): The reply, as a call without stream gets it.
+        delay (float): Seconds before the first token, and again before the rest.
+
+    Returns:
+        (AsyncIterator): The reply in litellm's own chunk type, usage last.
+    """
+    from litellm.types.utils import Delta
+    from litellm.types.utils import ModelResponseStream
+    from litellm.types.utils import StreamingChoices
+
+    def chunk(delta=None, finish=None, **kwargs):
+        choices = []
+        if delta is not None:
+            choices = [
+                StreamingChoices(index=0, delta=Delta(**delta), finish_reason=finish)
+            ]
+        return ModelResponseStream(
+            id="mocked", model="gpt-4o-mini", choices=choices, **kwargs
+        )
+
+    choice = response["choices"][0]
+    message = choice["message"]
+    deltas = []
+    for key in ("reasoning_content", "content", "refusal"):
+        text = message.get(key)
+        if text:
+            half = (len(text) + 1) // 2
+            deltas += [{key: text[:half]}, {key: text[half:]}]
+    calls = message.get("tool_calls") or []
+    for index, call in enumerate(calls):
+        name, arguments = call["function"]["name"], call["function"]["arguments"]
+        opening = {"name": name, "arguments": ""}
+        deltas.append(
+            {
+                "tool_calls": [
+                    {
+                        "index": index,
+                        "id": call["id"],
+                        "type": "function",
+                        "function": opening,
+                    }
+                ]
+            }
+        )
+        deltas.append(
+            {"tool_calls": [{"index": index, "function": {"arguments": arguments}}]}
+        )
+
+    async def chunks():
+        yield chunk({"role": "assistant"})
+        for position, delta in enumerate(deltas):
+            if position <= 1:
+                await asyncio.sleep(delay)
+            yield chunk(delta)
+        finish = choice.get("finish_reason") or ("tool_calls" if calls else "stop")
+        yield chunk({}, finish)
+        if response.get("usage"):
+            yield chunk(usage=response.get("usage"))
+
+    return chunks()
+
+
+def mock_provider(*replies, delay=0.0):
+    """A `side_effect` for a patched `litellm.acompletion`.
+
+    Each reply answers one request, in order, and the last one repeats. It comes
+    whole, or as chunks when the request asks to stream. An exception is raised.
+    """
+    requests = 0
+
+    async def acompletion(**kwargs):
+        nonlocal requests
+        reply = replies[min(requests, len(replies) - 1)]
+        requests += 1
+        if isinstance(reply, BaseException):
+            raise reply
+        return as_stream(reply, delay) if kwargs.get("stream") else reply
+
+    return acompletion
 
 
 def mock_decision_model(decision_model, *responses, model="jev-1.13.0"):

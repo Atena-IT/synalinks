@@ -334,13 +334,11 @@ class Generator(Module):
             (see `LanguageModel`; 'disable' is the same as 'none').
             Default to None (the language model's own `reasoning_effort`, else
             the provider default).
-        streaming (str): Optional. If true stream the LM response, enabled only if
-            `schema` is `None`. Honored in every phase (inference, reward,
-            optimizer) and in training: in a batched loop (predict / evaluate /
-            the optimizer forward pass) or during training the stream is drained
-            into a concrete prediction so it stays scorable while still recording
-            time-to-first / time-to-last token (the optimizer phase included, so
-            its TTFT is measured). Only an interactive single call (no active
+        streaming (str): Optional. If true stream the LM response, in every phase
+            (inference, reward, optimizer) and in training, with or without a
+            `schema` or tools, so its time-to-first / time-to-last token is
+            recorded. The prediction is the same as without streaming. Only an
+            interactive plain text call (no `schema`, no tools, no active
             op_scope and not training) hands the live stream back to the caller.
         tools (list): Optional. Live `synalinks.modules.Tool` objects (or a
             `{name: Tool}` mapping) the generator always exposes, merged with any
@@ -447,8 +445,6 @@ class Generator(Module):
         self.reasoning_effort = reasoning_effort
         self.use_inputs_schema = use_inputs_schema
         self.use_outputs_schema = use_outputs_schema
-        if schema and streaming:
-            streaming = False
         self.streaming = streaming
         # Live `Tool` objects the generator always exposes; merged with any
         # passed per-call. They are not JSON, so `get_config` serializes them as

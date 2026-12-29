@@ -1568,6 +1568,7 @@ class RecursiveLanguageModelAgent(FunctionCallingAgent):
                 return self._wrap_trajectory(agent_messages)
         else:
             final_result = await self.final_generator(trajectory)
+            ctx["answered"] = True
             if not self.schema:
                 # Schemaless fallback: the final generator emits a ChatMessage.
                 if final_result:
