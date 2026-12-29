@@ -106,8 +106,9 @@ class ChainOfThought(Module):
             the prompt (Default to False) (see `Generator`).
         return_inputs (bool): Optional. Whether or not to concatenate the inputs to
             the outputs (Default to False) (see `Generator`).
-        streaming (bool): Optional. If true, stream the LM response. Only takes
-            effect when `data_model`/`schema` is `None` (Default to False).
+        streaming (bool): Optional. If true, stream the LM response. A
+            `StreamingIterator` is handed back only for an interactive plain text
+            call, see `Generator` (Default to False).
         tools (list): Optional. Live `synalinks.modules.Tool` objects (or a
             `{name: Tool}` mapping) the underlying `Generator` always exposes,
             merged with any passed to `call`. Serialized as `tool_schemas`
@@ -173,9 +174,6 @@ class ChainOfThought(Module):
         self.use_inputs_schema = use_inputs_schema
         self.use_outputs_schema = use_outputs_schema
         self.return_inputs = return_inputs
-        # Streaming is only meaningful when there is no structured schema.
-        if self.schema and streaming:
-            streaming = False
         self.streaming = streaming
         self.tools = _as_tool_list(tools)
         self.tool_schemas = tool_schemas

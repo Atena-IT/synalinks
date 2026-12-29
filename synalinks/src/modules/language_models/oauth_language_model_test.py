@@ -19,6 +19,7 @@ from synalinks.src.backend import ChatRole
 from synalinks.src.backend import DataModel
 from synalinks.src.backend import Field
 from synalinks.src.backend import Image
+from synalinks.src.backend.common.op_scope import op_scope
 from synalinks.src.modules.language_models import LanguageModel
 from synalinks.src.modules.language_models import OAuthLanguageModel
 from synalinks.src.modules.language_models import oauth_language_model
@@ -607,6 +608,17 @@ class OAuthLanguageModelTest(testing.TestCase):
         lm = OAuthLanguageModel(model="codex/gpt-6.1-sol")
         with self.assertRaisesRegex(ValueError, "streaming"):
             await lm(_messages(), streaming=True)
+
+    async def test_a_streamed_evaluation_call_is_sent_plain(self):
+        recorder = Recorder(stdout=_events("ok"))
+        lm = OAuthLanguageModel(model="codex/gpt-6.1-sol")
+        with patch(_RUN, recorder), op_scope("inference"):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                result = await lm(_messages(), streaming=True)
+        self.assertEqual(result.get("content"), "ok")
+        self.assertEqual(lm.cumulated_streaming_calls, 0)
+        self.assertTrue(any("first token" in str(w.message) for w in caught))
 
     async def test_free_form_schema_is_rejected_before_any_call(self):
         recorder = Recorder(stdout=_events("{}"))

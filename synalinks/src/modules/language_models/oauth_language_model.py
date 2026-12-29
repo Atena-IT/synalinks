@@ -11,6 +11,7 @@ import warnings
 from synalinks.src.api_export import synalinks_export
 from synalinks.src.modules.language_models.language_model import DeterministicStopError
 from synalinks.src.modules.language_models.language_model import LanguageModel
+from synalinks.src.modules.language_models.language_model import _wants_iterator
 from synalinks.src.saving.object_registration import register_synalinks_serializable
 from synalinks.src.utils import model_catalog
 from synalinks.src.version import __version__
@@ -1059,7 +1060,8 @@ class OAuthLanguageModel(LanguageModel):
                 see the class docstring). Mutually exclusive with `schema`.
             tool_schemas (list): Optional wire-format tool declarations, as
                 with `LanguageModel`.
-            streaming (bool): Not supported, must be False.
+            streaming (bool): A call for a text iterator raises. Any other
+                streamed call is sent plain and its first token is not timed.
             **kwargs (keyword arguments): The additional keywords arguments
                 forwarded to the LM call (e.g. `tool_choice`,
                 `reasoning_effort`).
@@ -1073,18 +1075,27 @@ class OAuthLanguageModel(LanguageModel):
         if self._codex is None:
             self._codex = _codex_executable()
         return await super().call(
-            messages, schema=schema, tools=tools, tool_schemas=tool_schemas, **kwargs
+            messages,
+            schema=schema,
+            tools=tools,
+            tool_schemas=tool_schemas,
+            streaming=streaming,
+            **kwargs,
         )
 
     def _check_call(self, schema, tools, tool_schemas, streaming):
-        """Refuse a streamed call (a free-form schema: see `_wire_schema`).
+        """Refuse a call for a text iterator (a free-form schema: see
+        `_wire_schema`). Any other streamed call is sent plain and not timed.
 
         Raises:
-            ValueError: If `streaming` is set, or if `schema` comes with tools.
+            ValueError: If an iterator is asked for, or `schema` comes with tools.
         """
-        if streaming:
+        if streaming and _wants_iterator(schema, tools, tool_schemas):
             raise ValueError("`OAuthLanguageModel` does not support streaming.")
         super()._check_call(schema, tools, tool_schemas, streaming)
+
+    def _can_stream(self, kwargs):
+        return False  # The app-server gives a whole reply.
 
     def _wire_schema(self, schema):
         """The caller's schema rewritten for strict mode (see `_strict_schema`).

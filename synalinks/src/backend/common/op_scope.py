@@ -170,7 +170,18 @@ SAMPLE_INDEX = contextvars.ContextVar("synalinks_sample_index", default=None)
 # Trajectory start (for whole-trajectory time-to-first-token of agents)
 # ---------------------------------------------------------------------------
 
-_TRAJECTORY_START = contextvars.ContextVar("synalinks_trajectory_start", default=None)
+_TRAJECTORY = contextvars.ContextVar("synalinks_trajectory", default=None)
+
+
+def current_trajectory():
+    """Return the outermost in-flight agent trajectory, or ``None``.
+
+    A dict shared with the tasks the agent spawns: ``start``, its
+    ``time.perf_counter()`` stamp, and ``record_ttft``, which records the
+    whole-trajectory time-to-first-token from the latest LM call (``None`` when
+    that call was not timed). The agent runs it if that call gave its answer.
+    """
+    return _TRAJECTORY.get()
 
 
 def current_trajectory_start():
@@ -183,7 +194,8 @@ def current_trajectory_start():
     of its streamed final answer -- distinct from the per-call TTFT, which only
     times the final LM call.
     """
-    return _TRAJECTORY_START.get()
+    trajectory = _TRAJECTORY.get()
+    return trajectory["start"] if trajectory else None
 
 
 class trajectory_scope:
@@ -194,19 +206,23 @@ class trajectory_scope:
     the *outermost* agent's start. Like `op_scope`, the start is held in a
     ContextVar, so it is copied into the concurrent tasks/greenlets the agent
     spawns and the final LM call reads the value active when it was spawned.
+
+    Entering yields the trajectory to the outermost agent, ``None`` to a nested one.
     """
 
     def __init__(self):
         self._token = None
 
     def __enter__(self):
-        if _TRAJECTORY_START.get() is None:
-            self._token = _TRAJECTORY_START.set(time.perf_counter())
-        return self
+        if _TRAJECTORY.get() is not None:
+            return None
+        trajectory = {"start": time.perf_counter(), "record_ttft": None}
+        self._token = _TRAJECTORY.set(trajectory)
+        return trajectory
 
     def __exit__(self, *exc_info):
         # Only the scope that actually set the start resets it; nested scopes
         # (which found one already active) are no-ops, preserving the outermost.
         if self._token is not None:
-            _TRAJECTORY_START.reset(self._token)
+            _TRAJECTORY.reset(self._token)
         return False

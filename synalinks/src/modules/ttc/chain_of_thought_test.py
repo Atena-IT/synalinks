@@ -288,9 +288,9 @@ class ChainOfThoughtModuleTest(testing.TestCase):
         self.assertEqual("".join(thinking_parts), "Capital of France.")
         self.assertEqual("".join(content_parts), "Paris.")
 
-    async def test_streaming_disabled_when_schema_provided(self):
-        """Setting streaming=True alongside a structured schema is silently
-        downgraded: structured output requires the full response."""
+    async def test_streaming_is_kept_with_a_schema(self):
+        """With a schema the model streams and reads the reply whole, to time
+        its first token."""
 
         class Answer(DataModel):
             answer: str = Field(description="The correct answer")
@@ -301,8 +301,8 @@ class ChainOfThoughtModuleTest(testing.TestCase):
             language_model=language_model,
             streaming=True,
         )
-        self.assertFalse(cot.streaming)
-        self.assertFalse(cot.generator.streaming)
+        self.assertTrue(cot.streaming)
+        self.assertTrue(cot.generator.streaming)
 
     @patch("litellm.acompletion")
     async def test_chain_of_thought_with_reasoning_effort_none(self, mock_completion):

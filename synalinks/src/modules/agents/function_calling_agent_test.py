@@ -20,6 +20,7 @@ from synalinks.src.modules.language_models import LanguageModel
 from synalinks.src.modules.language_models.language_model import StreamingIterator
 from synalinks.src.programs import Program
 from synalinks.src.saving.object_registration import register_synalinks_serializable
+from synalinks.src.testing.test_utils import mock_provider
 
 
 def _lm_response(*, content=None, reasoning_content=None, tool_calls=None):
@@ -571,7 +572,7 @@ class FunctionCallingAgentTest(testing.TestCase):
 
         # The step calls no tool: its reply is the answer, handed over as a
         # stream.
-        mock_completion.side_effect = [_lm_response(content="Hello world.")]
+        mock_completion.side_effect = mock_provider(_lm_response(content="Hello world."))
 
         input_messages = ChatMessages(
             messages=[ChatMessage(role="user", content="say hi")]
@@ -610,8 +611,8 @@ class FunctionCallingAgentTest(testing.TestCase):
             name="autonomous_streaming_batched_test",
         )
 
-        # The step answers: its stream is drained in a batched loop.
-        mock_completion.side_effect = [_lm_response(content="Hello world.")]
+        # The step answers: its stream is read whole in a batched loop.
+        mock_completion.side_effect = mock_provider(_lm_response(content="Hello world."))
 
         input_messages = ChatMessages(
             messages=[ChatMessage(role="user", content="say hi")]
@@ -625,13 +626,14 @@ class FunctionCallingAgentTest(testing.TestCase):
         # The drained final answer is appended to the trajectory.
         contents = [m.get("content") for m in result.get_json()["messages"]]
         self.assertIn("Hello world.", contents)
-        # Draining the stream recorded one inference-phase streamed call.
+        # One call, counted and timed once.
+        self.assertEqual(language_model.inference_cumulated_calls, 1)
         self.assertEqual(language_model.inference_cumulated_streaming_calls, 1)
 
     @patch("litellm.acompletion")
-    async def test_streaming_disabled_when_schema_provided(self, _mock_completion):
-        """`streaming=True` alongside a structured `data_model` is silently
-        downgraded, since structured output needs the full response."""
+    async def test_streaming_is_kept_with_a_schema(self, _mock_completion):
+        """With a structured `data_model` the model streams and reads the
+        reply whole, to time its first token."""
 
         class FinalAnswer(DataModel):
             answer: str = Field(description="The final answer")
@@ -644,8 +646,9 @@ class FunctionCallingAgentTest(testing.TestCase):
             streaming=True,
             name="streaming_with_schema",
         )
-        self.assertFalse(agent.streaming)
-        self.assertFalse(agent.final_generator.streaming)
+        self.assertTrue(agent.streaming)
+        self.assertTrue(agent.final_generator.streaming)
+        self.assertTrue(agent.tool_calls_generator.streaming)
 
     @patch("litellm.acompletion")
     async def test_non_autonomous_mode_returns_chat_messages(self, mock_completion):
@@ -1442,12 +1445,12 @@ class AnswerInTheLoopTest(testing.TestCase):
         agent = await self._agent(
             "answer_streamed", autonomous=True, max_iterations=3, streaming=True
         )
-        mock_completion.side_effect = [
+        mock_completion.side_effect = mock_provider(
             _lm_response(
                 tool_calls=[{"name": "calculate", "arguments": {"expression": "10 + 20"}}]
             ),
             _lm_response(content="The result is 30."),
-        ]
+        )
         stream = await agent(self._ask())
         self.assertIsInstance(stream, StreamingIterator)
         self.assertEqual((await stream.aconsume()).get("content"), "The result is 30.")
@@ -1463,7 +1466,7 @@ class AnswerInTheLoopTest(testing.TestCase):
         agent = await self._agent(
             "answer_preamble", autonomous=True, max_iterations=3, streaming=True
         )
-        mock_completion.side_effect = [
+        mock_completion.side_effect = mock_provider(
             _lm_response(
                 content="I'll compute it.",
                 tool_calls=[
@@ -1471,7 +1474,7 @@ class AnswerInTheLoopTest(testing.TestCase):
                 ],
             ),
             _lm_response(content="The result is 30."),
-        ]
+        )
         stream = await agent(self._ask())
         self.assertEqual((await stream.aconsume()).get("content"), "The result is 30.")
         second = mock_completion.call_args_list[1].kwargs["messages"]
@@ -1572,3 +1575,98 @@ class AnswerInTheLoopTest(testing.TestCase):
         final_call = mock_completion.call_args_list[-1].kwargs
         # A schema and tools cannot share an LM call: asked without tools, as before.
         self.assertNotIn("tool_choice", final_call)
+
+
+class AgentTimeToFirstTokenTest(testing.TestCase):
+    CALL = {"name": "calculate", "arguments": {"expression": "10 + 20"}}
+
+    @staticmethod
+    async def _agent(name, language_model, tools=None, **kwargs):
+        inputs = Input(data_model=ChatMessages)
+        outputs = await FunctionCallingAgent(
+            language_model=language_model,
+            tools=tools or [Tool(calculate)],
+            streaming=True,
+            **kwargs,
+        )(inputs)
+        return Program(inputs=inputs, outputs=outputs, name=name)
+
+    @staticmethod
+    def _ask():
+        return ChatMessages(messages=[ChatMessage(role="user", content="10 + 20?")])
+
+    @patch("litellm.acompletion")
+    async def test_one_trajectory_ttft_however_the_agent_answers(self, completion):
+        class Answer(DataModel):
+            answer: str = Field(description="The answer")
+
+        call = _lm_response(tool_calls=[self.CALL])
+        text = _lm_response(content="30.")
+        output = _lm_response(
+            tool_calls=[{"name": "final_answer", "arguments": {"answer": "30"}}]
+        )
+        cases = {
+            "by_step": ({"max_iterations": 3}, [call, text]),
+            "by_final_generator": ({"max_iterations": 1}, [call, text]),
+            "by_output_tool": (
+                {"max_iterations": 3, "data_model": Answer},
+                [call, output],
+            ),
+        }
+        for name, (kwargs, replies) in cases.items():
+            language_model = LanguageModel(model="openai/gpt-4o-mini")
+            agent = await self._agent(name, language_model, **kwargs)
+            completion.side_effect = mock_provider(*replies, delay=0.05)
+            with op_scope("inference"):
+                await agent(self._ask())
+            self.assertEqual(language_model.cumulated_calls, 2, name)
+            self.assertEqual(language_model.inference_cumulated_trajectory_calls, 1, name)
+            # From the agent's start, so the tool-calling round counts too.
+            self.assertGreaterEqual(
+                language_model.inference_cumulated_trajectory_ttft_s, 0.14, name
+            )
+
+    @patch("litellm.acompletion")
+    async def test_an_interactive_tool_step_is_not_an_answer(self, completion):
+        language_model = LanguageModel(model="openai/gpt-4o-mini")
+        agent = await self._agent("interactive_ttft", language_model, autonomous=False)
+        completion.side_effect = mock_provider(
+            _lm_response(tool_calls=[self.CALL]), _lm_response(content="30.")
+        )
+        first = await agent(self._ask())
+        self.assertEqual(language_model.cumulated_trajectory_calls, 0)
+        stream = await agent(first)
+        self.assertEqual((await stream.aconsume()).get("content"), "30.")
+        self.assertEqual(language_model.cumulated_trajectory_calls, 1)
+        # Handing the answer over as a stream is not a call of its own.
+        self.assertEqual(language_model.cumulated_calls, 2)
+        self.assertEqual(language_model.cumulated_streaming_calls, 2)
+
+    @patch("litellm.acompletion")
+    async def test_a_sub_agent_leaves_the_trajectory_ttft_to_the_agent(self, completion):
+        sub_model = LanguageModel(model="openai/gpt-4o-mini")
+        sub_agent = await self._agent("expert", sub_model)
+
+        async def ask_expert(question: str):
+            """Ask the expert.
+
+            Args:
+                question (str): The question.
+            """
+            reply = await sub_agent(self._ask())
+            return {"answer": reply.get_json()["messages"][-1]["content"]}
+
+        language_model = LanguageModel(model="openai/gpt-4o-mini")
+        agent = await self._agent("asker", language_model, tools=[Tool(ask_expert)])
+        completion.side_effect = mock_provider(
+            _lm_response(
+                tool_calls=[{"name": "ask_expert", "arguments": {"question": "?"}}]
+            ),
+            _lm_response(content="30."),
+            _lm_response(content="The expert says 30."),
+        )
+        with op_scope("inference"):
+            await agent(self._ask())
+        self.assertEqual(sub_model.cumulated_calls, 1)
+        self.assertEqual(sub_model.cumulated_trajectory_calls, 0)
+        self.assertEqual(language_model.cumulated_trajectory_calls, 1)

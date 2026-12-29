@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler
 from http.server import HTTPServer
 from unittest.mock import patch
 
+import litellm
 from litellm.types.utils import Choices
 from litellm.types.utils import CompletionTokensDetailsWrapper
 from litellm.types.utils import Message
@@ -27,10 +28,12 @@ from synalinks.src.backend import ChatRole
 from synalinks.src.backend import DataModel
 from synalinks.src.backend import Image
 from synalinks.src.backend.common.op_scope import _OP_SCOPE
+from synalinks.src.backend.common.op_scope import op_scope
 from synalinks.src.backend.pydantic.media import allow_media_root
 from synalinks.src.modules.core.tool import Tool
 from synalinks.src.modules.language_models import LanguageModel
 from synalinks.src.modules.language_models.language_model import tool_to_wire
+from synalinks.src.testing.test_utils import mock_provider
 
 _SAMPLE_IMAGE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -472,7 +475,6 @@ class LanguageModelTest(testing.TestCase):
     async def test_streaming_records_the_call_usage_and_cost(self, mock_completion):
         """A drained stream counts as a call, with the tokens of its final
         usage-only chunk (empty `choices`) and the cost litellm reports."""
-        from synalinks.src.backend.common.op_scope import op_scope
 
         class Stream:
             def __init__(self, chunks):
@@ -497,17 +499,15 @@ class LanguageModelTest(testing.TestCase):
                 {"choices": [], "usage": usage},
             ]
         )
-        with op_scope("inference"):
-            response = await language_model(messages, streaming=True)
-            message = await response.aconsume()
+        response = await language_model(messages, streaming=True)
+        message = await response.aconsume()
         self.assertEqual(message.get("content"), "Hello")
         self.assertEqual(
             mock_completion.call_args.kwargs["stream_options"], {"include_usage": True}
         )
-        for prefix in ("", "inference_"):
-            self.assertEqual(getattr(language_model, f"{prefix}cumulated_calls"), 1)
-            self.assertEqual(getattr(language_model, f"{prefix}cumulated_tokens"), 15)
-            self.assertEqual(getattr(language_model, f"{prefix}cumulated_cost"), 0.01)
+        self.assertEqual(language_model.cumulated_calls, 1)
+        self.assertEqual(language_model.cumulated_tokens, 15)
+        self.assertEqual(language_model.cumulated_cost, 0.01)
 
     @patch("litellm.acompletion")
     async def test_streaming_abandoned_before_exhaustion_records_nothing(
@@ -2309,7 +2309,7 @@ class BuildRequestTest(testing.TestCase):
         structured = await lm.build_request(
             _question(), schema=_BuiltAnswer.get_schema(), streaming=True
         )
-        self.assertNotIn("stream", structured)
+        self.assertTrue(structured["stream"])
 
 
 class _ThoughtAnswer(DataModel):
@@ -2341,3 +2341,168 @@ class FallbackSchemaTest(testing.TestCase):
         self.assertNotIn("thinking", primary_schema["properties"])
         self.assertIn("thinking", fallback_schema["properties"])
         self.assertIn("thinking", fallback_schema["required"])
+
+
+class _City(DataModel):
+    answer: str
+
+
+_SEARCH = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search",
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+        },
+    }
+]
+
+
+def _reply(**message):
+    """A whole reply with usage and a price, as litellm returns one."""
+    reply = _lm_response(prompt_tokens=12, completion_tokens=8, cost=0.002)
+    reply.usage.cost = 0.002
+    reply.choices[0].message = Message(role="assistant", **message)
+    return reply
+
+
+def _tool_call_reply():
+    call = {
+        "id": "call_0",
+        "type": "function",
+        "function": {"name": "search", "arguments": '{"q": "Paris"}'},
+    }
+    return _reply(content=None, tool_calls=[call])
+
+
+async def _evaluation_call(lm, **kwargs):
+    """One streamed call, as `predict` and `evaluate` make it."""
+    with op_scope("inference"):
+        return await lm(_chat_messages(), streaming=True, **kwargs)
+
+
+def _says_not_measured(caught):
+    return any("first token" in str(w.message) for w in caught)
+
+
+class StreamedCallTest(testing.TestCase):
+    @patch("litellm.acompletion")
+    async def test_a_streamed_evaluation_call_reads_as_a_plain_one(self, completion):
+        cases = [
+            ({"schema": _City.get_schema()}, _reply(content='{"answer": "Paris"}')),
+            ({"tool_schemas": _SEARCH}, _tool_call_reply()),
+            ({}, _reply(content="Paris.", reasoning_content="The capital.")),
+            ({}, _reply(content="No.", refusal="not that")),
+        ]
+        for kwargs, reply in cases:
+            completion.side_effect = mock_provider(reply)
+            seen = []
+            for streaming in (False, True):
+                lm = LanguageModel(model="openai/gpt-4o-mini")
+                with op_scope("inference"):
+                    result = await lm(_chat_messages(), streaming=streaming, **kwargs)
+                seen.append(
+                    (
+                        result.get_json(),
+                        lm.cumulated_calls,
+                        lm.cumulated_tokens,
+                        lm.cumulated_cost,
+                        lm.last_call_finish_reason,
+                    )
+                )
+                self.assertEqual(lm.inference_cumulated_streaming_calls, int(streaming))
+            self.assertEqual(seen[1], seen[0])
+
+    @patch("litellm.acompletion")
+    async def test_time_to_first_and_last_token_are_measured(self, completion):
+        completion.side_effect = mock_provider(_tool_call_reply(), delay=0.2)
+        lm = LanguageModel(model="openai/gpt-4o-mini")
+        await _evaluation_call(lm, tool_schemas=_SEARCH)
+        ttft = lm.inference_cumulated_streaming_ttft_s
+        self.assertGreaterEqual(ttft, 0.19)
+        self.assertLess(ttft, 0.39)
+        self.assertGreaterEqual(lm.inference_cumulated_streaming_ttlt_s, ttft + 0.19)
+        self.assertGreaterEqual(lm.cumulated_elapsed_s, 0.39)
+
+    @patch("litellm.acompletion")
+    async def test_a_stream_litellm_would_fake_is_not_asked_for(self, completion):
+        cases = [
+            ("groq/llama-3.3-70b-versatile", {"schema": _City.get_schema()}),
+            ("azure/o1", {}),
+        ]
+        for model, kwargs in cases:
+            completion.side_effect = mock_provider(_reply(content='{"answer": "Paris"}'))
+            lm = LanguageModel(model=model)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                result = await _evaluation_call(lm, **kwargs)
+            self.assertIsNotNone(result, model)
+            self.assertNotIn("stream", completion.call_args.kwargs, model)
+            self.assertEqual(lm.cumulated_streaming_calls, 0, model)
+            self.assertTrue(_says_not_measured(caught), model)
+
+    @patch("litellm.acompletion")
+    async def test_a_refused_stream_is_sent_once_without(self, completion):
+        error = litellm.BadRequestError(
+            "no stream with response_format", model="x", llm_provider="openai"
+        )
+        completion.side_effect = mock_provider(
+            error, _reply(content='{"answer": "Paris"}')
+        )
+        lm = LanguageModel(model="openai/gpt-4o-mini")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = await _evaluation_call(lm, schema=_City.get_schema())
+        self.assertEqual(result.get_json(), {"answer": "Paris"})
+        self.assertEqual(completion.call_count, 2)
+        self.assertTrue(completion.call_args_list[0].kwargs["stream"])
+        self.assertNotIn("stream", completion.call_args.kwargs)
+        self.assertNotIn("stream_options", completion.call_args.kwargs)
+        self.assertEqual(lm.cumulated_calls, 1)
+        self.assertEqual(lm.cumulated_failed_calls, 0)
+        self.assertEqual(lm.cumulated_streaming_calls, 0)
+        self.assertTrue(_says_not_measured(caught))
+
+    async def test_a_stream_without_usage_says_tokens_are_estimates(self):
+        # litellm's own stream wrapper: it fills a usage nobody sent with its
+        # estimate, so only what it received tells.
+        async def mocked(lm, messages, **kwargs):
+            return await litellm.acompletion(
+                model=lm.model, messages=messages, mock_response="Paris.", **kwargs
+            )
+
+        lm = LanguageModel(model="openai/gpt-4o-mini")
+        with patch.object(LanguageModel, "_acompletion", mocked):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                await _evaluation_call(lm)
+        self.assertGreater(lm.cumulated_tokens, 0)
+        self.assertTrue(any("estimates" in str(w.message) for w in caught))
+
+    @patch("litellm.acompletion")
+    async def test_the_fallback_gets_the_callers_streaming(self, completion):
+        completion.side_effect = mock_provider(
+            RuntimeError("down"), _reply(content='{"answer": "Paris"}')
+        )
+        lm = LanguageModel(
+            model="groq/llama-3.3-70b-versatile",
+            retry=1,
+            fallback=LanguageModel(model="openai/gpt-4o-mini"),
+        )
+        result = await _evaluation_call(lm, schema=_City.get_schema())
+        self.assertEqual(result.get_json(), {"answer": "Paris"})
+        self.assertTrue(completion.call_args.kwargs["stream"])
+        self.assertEqual(lm.fallback.inference_cumulated_streaming_calls, 1)
+
+    @patch("litellm.acompletion")
+    async def test_a_cached_evaluation_call_is_not_timed(self, completion):
+        completion.side_effect = mock_provider(_tool_call_reply())
+        lm = LanguageModel(
+            model="openai/gpt-4o-mini",
+            cache_dir=os.path.join(self.get_temp_dir(), "lm_cache"),
+        )
+        first = await _evaluation_call(lm, tool_schemas=_SEARCH)
+        second = await _evaluation_call(lm, tool_schemas=_SEARCH)
+        self.assertEqual(second.get_json(), first.get_json())
+        self.assertEqual(completion.call_count, 1)
+        self.assertEqual(lm.cumulated_streaming_calls, 1)

@@ -6,6 +6,7 @@ import logging
 import os
 import time
 import warnings
+from functools import partial
 from typing import NamedTuple
 
 import litellm
@@ -21,6 +22,7 @@ from synalinks.src.backend import ChatMessages
 from synalinks.src.backend import ChatRole
 from synalinks.src.backend import JsonDataModel
 from synalinks.src.backend.common.op_scope import current_op_scope
+from synalinks.src.backend.common.op_scope import current_trajectory
 from synalinks.src.backend.common.op_scope import current_trajectory_start
 from synalinks.src.backend.pydantic.chat_completions import to_chat_completion_message
 from synalinks.src.backend.pydantic.media import place_tool_result_media
@@ -160,7 +162,6 @@ class _PreparedRequest(NamedTuple):
     messages: list
     schema: dict | None
     schema_had_thinking: bool
-    streaming: bool
     kwargs: dict
 
 
@@ -259,6 +260,17 @@ def tool_to_wire(tool):
     if tool.description:
         function["description"] = tool.description
     return {"type": "function", "function": function}
+
+
+# The parts of a stream delta that are tokens of the reply.
+_TOKEN_KEYS = ("content", "reasoning_content", "tool_calls")
+
+
+def _wants_iterator(schema, tools, tool_schemas):
+    """Whether `streaming=True` asks for a `StreamingIterator`: a plain text
+    call outside `predict`, `evaluate` and `fit`. Any other streamed call is
+    read whole by the model, which times it."""
+    return not (schema or tools or tool_schemas) and current_op_scope() is None
 
 
 def _cached_message_to_chunks(json_instance):
@@ -944,8 +956,11 @@ class LanguageModel(Module):
                 `tools`. Use this to expose tools you already have a schema for
                 without wrapping them in a `synalinks.modules.Tool`. Subject to
                 the same mutual exclusivity with `schema` as `tools`.
-            streaming (bool): Enable streaming (optional). Default to False.
-                Can be enabled only if schema is None.
+            streaming (bool): Stream the reply (optional). Default to False.
+                A plain text call outside `predict`, `evaluate` and `fit`
+                returns a `StreamingIterator`. Any other call reads the stream
+                itself, records its time to first and last token and returns
+                the same data model as without streaming.
             **kwargs (keyword arguments): The additional keywords arguments
                 forwarded to the LM call.
         Returns:
@@ -954,10 +969,14 @@ class LanguageModel(Module):
         if not messages:
             return None
         self._check_call(schema, tools, tool_schemas, streaming)
+        iterator = streaming and _wants_iterator(schema, tools, tool_schemas)
         # Cleared per call: a cache hit or a streamed call has no choice to
         # read it from and must not report the previous call's reason.
         self.last_call_finish_reason = None
         _CURRENT_CALL_USAGE.set(None)
+        trajectory = current_trajectory()
+        if trajectory is not None:
+            trajectory["record_ttft"] = None  # Only a timed call leaves one.
         input_kwargs = copy.deepcopy(kwargs)
         # The fallback is another model: it gets the schema this model takes
         # (`_wire_schema`), not the one rewritten for this call (`thinking`
@@ -972,14 +991,13 @@ class LanguageModel(Module):
             kwargs,
             resolve_media=True,
         )
-        formatted_messages, schema, schema_had_thinking, streaming, kwargs = prepared
+        formatted_messages, schema, schema_had_thinking, kwargs = prepared
         # Persistent on-disk cache: keyed by the fully-formatted request
         # (model, wire messages, schema and final kwargs), so any change to
         # prompts, tools or generation parameters yields a different entry.
-        # The `stream` flag is excluded from the key: a streamed call stores
-        # the same assistant ChatMessage a non-streamed schema-less call does
-        # (streaming forces schema=None), so both share one entry; a hit is
-        # replayed as a single-chunk stream when `streaming=True`.
+        # The `stream` flag is excluded from the key: a call stores the same
+        # reply streamed or not, so both share one entry; a hit is replayed as
+        # a single-chunk stream when an iterator is wanted.
         cache_key = None
         if self._file_cache is not None:
             cache_key = self._file_cache.make_key(
@@ -999,7 +1017,7 @@ class LanguageModel(Module):
                 if cached_json is not None:
                     self._record_event("cache_hits")
                     _CURRENT_CALL_USAGE.set({"cache_hit": True})
-                    if streaming:
+                    if iterator:
                         return StreamingIterator(_cached_message_to_chunks(cached_json))
                     return JsonDataModel(
                         json=cached_json,
@@ -1010,12 +1028,12 @@ class LanguageModel(Module):
             response = await self._call_with_retry(
                 formatted_messages,
                 schema,
-                streaming,
+                iterator,
                 schema_had_thinking,
                 **kwargs,
             )
             if cache_key is not None and response is not None:
-                if streaming:
+                if iterator:
                     # Cache once the caller drains the stream; an abandoned
                     # stream is incomplete and is not cached.
                     file_cache = self._file_cache
@@ -1060,8 +1078,8 @@ class LanguageModel(Module):
 
         Returns:
             (_PreparedRequest): the wire messages, the schema the LM is asked
-                for, whether it had a `thinking` field, whether the call
-                streams, and the final kwargs.
+                for, whether it had a `thinking` field, and the final kwargs
+                (with `stream` when the request streams).
         """
         # Merge instance-level defaults; per-call kwargs win.
         kwargs = {**self.default_kwargs, **kwargs}
@@ -1384,8 +1402,13 @@ class LanguageModel(Module):
                     "api_base": self.api_base,
                 }
             )
-        if streaming and schema:
-            streaming = False
+        if streaming and not _wants_iterator(schema, tools, tool_schemas):
+            if not self._can_stream(kwargs):
+                warnings.warn(
+                    f"{self} cannot stream this request, so its time to first "
+                    "token is not measured."
+                )
+                streaming = False
         if streaming:
             # Ask for the final usage chunk, so the stream's tokens and cost count.
             kwargs.update({"stream": True, "stream_options": {"include_usage": True}})
@@ -1397,9 +1420,7 @@ class LanguageModel(Module):
                 "cache_control": {"type": "ephemeral"},
             }
             formatted_messages[0] = system_message_with_cache_control
-        return _PreparedRequest(
-            formatted_messages, schema, schema_had_thinking, streaming, kwargs
-        )
+        return _PreparedRequest(formatted_messages, schema, schema_had_thinking, kwargs)
 
     async def build_request(
         self,
@@ -1440,7 +1461,7 @@ class LanguageModel(Module):
             tool_schemas (list): Tool declarations already in wire shape
                 (optional). Mutually exclusive with `schema`.
             streaming (bool): Whether the call would stream (optional): it
-                sets `stream`, as in `call()`, unless a schema is given.
+                sets `stream` as `call()` would.
             **kwargs (keyword arguments): The call's own keyword arguments.
 
         Returns:
@@ -1513,6 +1534,76 @@ class LanguageModel(Module):
             caching=self.caching,
             **kwargs,
         )
+
+    def _can_stream(self, kwargs):
+        """Whether the provider streams this request. litellm sends some
+        without `stream` and makes one chunk of the reply, whose time to first
+        token would be the whole call's."""
+        try:
+            model, provider, _, _ = litellm.get_llm_provider(self.model)
+            if provider in ("groq", "databricks"):
+                return "response_format" not in kwargs
+            config = litellm.ProviderConfigManager.get_provider_chat_config(
+                model, litellm.LlmProviders(provider)
+            )
+            return not config.should_fake_stream(
+                model=model, stream=True, custom_llm_provider=provider
+            )
+        except Exception:  # noqa: BLE001
+            return True  # A model litellm does not know: ask it to stream.
+
+    def _add_latency(self, op_scope, **increments):
+        """Add a streamed call's timings to the counters (all-time and
+        `op_scope`'s)."""
+        _accumulate(self, "", increments, None)
+        if op_scope is not None:
+            _accumulate(self, f"{op_scope}_", increments, None)
+
+    async def _read_stream(self, formatted_messages, kwargs):
+        """Send a request streamed, read it whole and rebuild the reply.
+
+        Returns:
+            (tuple): the reply, as a call without `stream` gets it, then the
+                `time.perf_counter()` of its first and of its last token (both
+                `None` if the provider refused to stream it).
+        """
+        chunks, first, last = [], None, None
+        try:
+            stream = await self._acompletion(formatted_messages, **kwargs)
+            async for chunk in stream:
+                if chunk.get("choices"):
+                    delta = chunk["choices"][0].get("delta") or {}
+                    if any(delta.get(key) for key in _TOKEN_KEYS):
+                        last = time.perf_counter()
+                        first = first or last
+                chunks.append(chunk)
+        except litellm.BadRequestError as error:
+            plain = {
+                k: v for k, v in kwargs.items() if k not in ("stream", "stream_options")
+            }
+            response = await self._acompletion(formatted_messages, **plain)
+            warnings.warn(
+                f"{self} refused to stream, so its time to first token is not "
+                f"measured: {error}"
+            )
+            return response, None, None
+        if not chunks:
+            raise ValueError("Empty response from the language model: an empty stream.")
+        # litellm puts its own estimate in the chunks it yields when the provider
+        # sends no usage: only the chunks it received tell.
+        received = getattr(stream, "chunks", chunks)
+        if not any(_safe_get(chunk, "usage") for chunk in received):
+            warnings.warn(f"{self} streamed no usage: tokens and cost are estimates.")
+        response = litellm.stream_chunk_builder(chunks, messages=formatted_messages)
+        # The builder leaves the refusal out.
+        refusal = "".join(
+            (chunk["choices"][0].get("delta") or {}).get("refusal") or ""
+            for chunk in chunks
+            if chunk.get("choices")
+        )
+        if refusal:
+            response["choices"][0]["message"]["refusal"] = refusal
+        return response, first, last
 
     def _record_usage(
         self, usage, response_cost, elapsed_s, op_scope, hidden=None, calls=1
@@ -1597,7 +1688,7 @@ class LanguageModel(Module):
             _accumulate(self, f"{op_scope}_", flat_increments, extras)
 
     async def _call_with_retry(
-        self, formatted_messages, schema, streaming, schema_had_thinking, **kwargs
+        self, formatted_messages, schema, iterator, schema_had_thinking, **kwargs
     ):
         """Perform the LM call with tenacity retry logic."""
         logger = logging.getLogger(__name__)
@@ -1618,7 +1709,13 @@ class LanguageModel(Module):
             response_str = ""
             try:
                 t0 = time.perf_counter()
-                response = await self._acompletion(formatted_messages, **kwargs)
+                first = last = None
+                if kwargs.get("stream") and not iterator:
+                    response, first, last = await self._read_stream(
+                        formatted_messages, kwargs
+                    )
+                else:
+                    response = await self._acompletion(formatted_messages, **kwargs)
                 elapsed_s = time.perf_counter() - t0
                 op_scope = current_op_scope()
                 response_cost = None
@@ -1628,7 +1725,7 @@ class LanguageModel(Module):
                         if response_cost is not None:
                             self.last_call_cost = response_cost
                 # A stream's iterator records its usage once it completes.
-                if not streaming:
+                if not iterator:
                     self._record_usage(
                         response.get("usage"),
                         response_cost,
@@ -1637,11 +1734,10 @@ class LanguageModel(Module):
                         getattr(response, "_hidden_params", None),
                         calls=0,
                     )
-                if streaming:
+                if iterator:
                     return StreamingIterator(
                         response,
                         language_model=self,
-                        op_scope=op_scope,
                         request_start=t0,
                         trajectory_start=current_trajectory_start(),
                     )
@@ -1754,6 +1850,21 @@ class LanguageModel(Module):
                         json_instance["audio"] = audio
                 # A valid reply: only now is it a successful call.
                 self._record_event("calls")
+                if first is not None:
+                    self._add_latency(
+                        op_scope,
+                        streaming_calls=1,
+                        streaming_ttft_s=first - t0,
+                        streaming_ttlt_s=last - t0,
+                    )
+                    trajectory = current_trajectory()
+                    if trajectory is not None:
+                        trajectory["record_ttft"] = partial(
+                            self._add_latency,
+                            op_scope,
+                            trajectory_calls=1,
+                            trajectory_ttft_s=first - trajectory["start"],
+                        )
                 return JsonDataModel(
                     json=json_instance,
                     schema=schema if schema else ChatMessage.get_schema(),
@@ -2029,7 +2140,8 @@ class StreamingIterator:
 
     When `language_model` and `request_start` are provided, the iterator times
     each consumed stream and, once exhausted, records two latencies onto the
-    LM's operational counters (all-time + the phase captured at request time):
+    LM's all-time operational counters (the model hands back an iterator only
+    outside `predict`, `evaluate` and `fit`):
     the call itself, with the usage and cost of the final usage chunk, then
     time-to-first-token (request start -> first non-empty chunk) and
     time-to-last-token (request start -> final non-empty chunk). These drive
@@ -2048,14 +2160,12 @@ class StreamingIterator:
         iterator,
         *,
         language_model=None,
-        op_scope=None,
         request_start=None,
         trajectory_start=None,
     ):
         self._iterator = iterator
         self._is_async = hasattr(iterator, "__anext__") or hasattr(iterator, "__aiter__")
         self._language_model = language_model
-        self._op_scope = op_scope
         self._request_start = request_start
         self._trajectory_start = trajectory_start
         self._first_token_time = None
@@ -2119,25 +2229,24 @@ class StreamingIterator:
         if cost is not None:
             lm.last_call_cost = cost
         lm._record_usage(
-            self._usage, cost, time.perf_counter() - self._request_start, self._op_scope
+            self._usage, cost, time.perf_counter() - self._request_start, None
         )
         if self._first_token_time is None:
             return
-        increments = {
-            "streaming_calls": 1,
-            "streaming_ttft_s": self._first_token_time - self._request_start,
-            "streaming_ttlt_s": self._last_token_time - self._request_start,
-        }
+        lm._add_latency(
+            None,
+            streaming_calls=1,
+            streaming_ttft_s=self._first_token_time - self._request_start,
+            streaming_ttlt_s=self._last_token_time - self._request_start,
+        )
         # Whole-trajectory TTFT, only when this streamed call ran inside an agent
         # trajectory: time from the (outermost) agent's start to the first token.
         if self._trajectory_start is not None:
-            increments["trajectory_calls"] = 1
-            increments["trajectory_ttft_s"] = (
-                self._first_token_time - self._trajectory_start
+            lm._add_latency(
+                None,
+                trajectory_calls=1,
+                trajectory_ttft_s=self._first_token_time - self._trajectory_start,
             )
-        _accumulate(lm, "", increments, None)
-        if self._op_scope is not None:
-            _accumulate(lm, f"{self._op_scope}_", increments, None)
 
     async def __anext__(self):
         while True:
