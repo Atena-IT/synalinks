@@ -114,6 +114,23 @@ class SynalinksProgramModel(mlflow.pyfunc.PythonModel):
         return [o.get_json() if o is not None else None for o in outputs]
 
 
+def _send(write, **kwargs):
+    """Call `write`, once more if the connection dropped under it.
+
+    A server closes a connection that sat idle, and one reused just then is reset.
+    MLflow's client (3.18 and later) does not send such a write again.
+    """
+    try:
+        return write(**kwargs)
+    except Exception as e:
+        cause = e
+        while cause and not isinstance(cause, (ConnectionResetError, BrokenPipeError)):
+            cause = cause.__cause__ or cause.__context__
+        if cause is None:
+            raise
+    return write(**kwargs)
+
+
 def _json_schema_to_mlflow_type(schema, defs):
     """Map a JSON schema node to an MLflow type, `AnyType` when unsure."""
     from mlflow.types import DataType
@@ -1119,7 +1136,8 @@ class Monitor(Callback):
 
         def log_one(trace_id, value, target):
             try:
-                mlflow.log_feedback(
+                _send(
+                    mlflow.log_feedback,
                     trace_id=trace_id,
                     name="reward",
                     value=float(value),
@@ -1127,7 +1145,8 @@ class Monitor(Callback):
                     metadata={"mlflow.assessment.sourceRunId": run_id},
                 )
                 if target is not None:
-                    mlflow.log_expectation(
+                    _send(
+                        mlflow.log_expectation,
                         trace_id=trace_id,
                         name="expected_output",
                         value=target,
